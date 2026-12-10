@@ -95,9 +95,10 @@ export class DOStorageFS extends BaseFilesystem {
   readonly storage: SyncStorage;
   private nodes = new Map<string, FsNode>();
   private children = new Map<string, Set<string>>();
-  private fds = new Map<number, string>();
+  private fds = new Map<number, FsNode>();
   private nextFd = 3;
   private cache = new Map<number, CacheEntry>(); // insertion order = LRU
+  private fidIndex = new Map<number, FsNode>();
   private dirtyNodes = new Set<string>();
   private dirtyCount = 0;
   private nextFid = 1;
@@ -152,6 +153,7 @@ export class DOStorageFS extends BaseFilesystem {
 
   private addNode(n: FsNode) {
     this.nodes.set(n.path, n);
+    if (n.fid) this.fidIndex.set(n.fid, n);
     if (n.path !== "/") {
       const p = parentOf(n.path);
       let set = this.children.get(p);
@@ -162,6 +164,8 @@ export class DOStorageFS extends BaseFilesystem {
   }
 
   private dropNode(path: string) {
+    const n = this.nodes.get(path);
+    if (n?.fid && this.fidIndex.get(n.fid) === n) this.fidIndex.delete(n.fid);
     this.nodes.delete(path);
     this.children.get(parentOf(path))?.delete(baseName(path));
     this.children.delete(path);
@@ -209,11 +213,27 @@ export class DOStorageFS extends BaseFilesystem {
   }
 
   private file(fd: number): FsNode {
-    const path = this.fds.get(fd);
-    if (path === undefined) throw new FsError("EBADF", `Bad file descriptor ${fd}`);
-    const n = this.resolve(path);
-    if (n.fid === 0) throw new FsError("EISDIR", `Is a directory: ${path}`);
+    const n = this.fds.get(fd);
+    if (!n) throw new FsError("EBADF", `Bad file descriptor ${fd}`);
+    if (n.fid === 0) throw new FsError("EISDIR", `Is a directory: ${n.path}`);
     return n;
+  }
+
+  /** A node removed from the tree while still open: its writes are discarded on flush. */
+  private isLive(n: FsNode) {
+    return this.nodes.get(n.path) === n;
+  }
+
+  /** transactionSync that tolerates re-entry (flushes can happen inside other operations). */
+  private txDepth = 0;
+  private tx<T>(fn: () => T): T {
+    if (this.txDepth > 0) return fn();
+    this.txDepth++;
+    try {
+      return this.storage.transactionSync(fn);
+    } finally {
+      this.txDepth--;
+    }
   }
 
   // ---------------------------------------------------------------- chunk cache
@@ -243,6 +263,19 @@ export class DOStorageFS extends BaseFilesystem {
     this.evict(1);
     this.cache.set(k, e);
     return e;
+  }
+
+  /** Chunk content (cache or storage) without inserting into the cache. */
+  private readChunkRaw(fid: number, idx: number): Uint8Array {
+    const data = new Uint8Array(CHUNK_SIZE);
+    const hit = this.cache.get(ckey(fid, idx));
+    if (hit) {
+      data.set(hit.data);
+      return data;
+    }
+    const row = this.storage.sql.exec<{ data: unknown }>(`SELECT data FROM fs_chunk WHERE fid=? AND idx=?`, fid, idx).toArray()[0];
+    if (row) data.set(blob(row.data));
+    return data;
   }
 
   private markDirty(e: CacheEntry) {
@@ -305,12 +338,16 @@ export class DOStorageFS extends BaseFilesystem {
   /** Persist all dirty chunks and nodes in one transaction. */
   flush() {
     if (this.dirtyCount === 0 && this.dirtyNodes.size === 0) return;
-    this.storage.transactionSync(() => {
+    this.tx(() => {
       const sql = this.storage.sql;
       for (const e of this.cache.values()) {
         if (!e.dirty) continue;
-        const n = this.fidNode(e.fid);
-        const len = n ? Math.max(0, Math.min(CHUNK_SIZE, n.size - e.idx * CHUNK_SIZE)) : CHUNK_SIZE;
+        const n = this.fidIndex.get(e.fid);
+        if (!n) {
+          e.dirty = false; // file was removed: never persist orphan chunks
+          continue;
+        }
+        const len = Math.max(0, Math.min(CHUNK_SIZE, n.size - e.idx * CHUNK_SIZE));
         this.cowChunk(e.fid, e.idx);
         sql.exec(
           `INSERT INTO fs_chunk(fid, idx, ver, data) VALUES (?, ?, ?, ?)
@@ -332,16 +369,6 @@ export class DOStorageFS extends BaseFilesystem {
     this.onFlush?.();
   }
 
-  private fidIndex = new Map<number, FsNode>();
-  private fidNode(fid: number): FsNode | undefined {
-    const cached = this.fidIndex.get(fid);
-    if (cached && this.nodes.get(cached.path) === cached && cached.fid === fid) return cached;
-    for (const n of this.nodes.values()) if (n.fid === fid) {
-      this.fidIndex.set(fid, n);
-      return n;
-    }
-    return undefined;
-  }
 
   // ---------------------------------------------------------------- replication cuts
 
@@ -362,7 +389,7 @@ export class DOStorageFS extends BaseFilesystem {
     if (this.cut) throw new Error("a cut is already open");
     this.flush();
     const hi = this.ver;
-    this.storage.transactionSync(() => {
+    this.tx(() => {
       this.ver = hi + 1;
       this.setMeta("ver", this.ver);
       this.cut = { lo, hi };
@@ -415,7 +442,7 @@ export class DOStorageFS extends BaseFilesystem {
   }
 
   endCut() {
-    this.storage.transactionSync(() => {
+    this.tx(() => {
       this.cut = null;
       this.setMeta("cut", null);
       this.storage.sql.exec(`DELETE FROM fs_cow`);
@@ -445,7 +472,7 @@ export class DOStorageFS extends BaseFilesystem {
 
   /** Replace the node table with a restored one and drop chunks that do not belong to it. */
   restoreNodes(nodes: FsNode[], ver: number) {
-    this.storage.transactionSync(() => {
+    this.tx(() => {
       const sql = this.storage.sql;
       sql.exec(`DELETE FROM fs_node`);
       this.nodes.clear();
@@ -481,7 +508,7 @@ export class DOStorageFS extends BaseFilesystem {
 
   /** Erase everything (used before a restore into a non-empty store). */
   wipe() {
-    this.storage.transactionSync(() => {
+    this.tx(() => {
       for (const t of ["fs_node", "fs_chunk", "fs_cow", "fs_meta"]) this.storage.sql.exec(`DELETE FROM ${t}`);
     });
     this.nodes.clear();
@@ -519,13 +546,16 @@ export class DOStorageFS extends BaseFilesystem {
   }
 
   fstat(fd: number): FsStats {
-    const path = this.fds.get(fd);
-    if (path === undefined) throw new FsError("EBADF", `Bad file descriptor ${fd}`);
-    return this.lstat(path);
+    const n = this.fds.get(fd);
+    if (!n) throw new FsError("EBADF", `Bad file descriptor ${fd}`);
+    return this.stat(n);
   }
 
   lstat(path: string): FsStats {
-    const n = this.resolve(path);
+    return this.stat(this.resolve(path));
+  }
+
+  private stat(n: FsNode): FsStats {
     const blksize = 4096;
     return {
       dev: 0, ino: 0, mode: n.mode, nlink: 1, uid: 0, gid: 0, rdev: 0,
@@ -555,7 +585,7 @@ export class DOStorageFS extends BaseFilesystem {
   open(path: string, _flags?: string, _mode?: number): number {
     const n = this.resolve(path);
     const fd = this.nextFd++;
-    this.fds.set(fd, n.path);
+    this.fds.set(fd, n);
     return fd;
   }
 
@@ -568,6 +598,11 @@ export class DOStorageFS extends BaseFilesystem {
   read(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number {
     const n = this.file(fd);
     if (position >= n.size || length <= 0) return 0;
+    if (!this.isLive(n)) {
+      // unlinked while open: content is gone (we do not keep unlinked files alive)
+      new Uint8Array(buffer.buffer, buffer.byteOffset + offset, Math.min(length, n.size - position)).fill(0);
+      return Math.min(length, n.size - position);
+    }
     const total = Math.min(length, n.size - position);
     const dst = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, total);
     let done = 0;
@@ -593,6 +628,7 @@ export class DOStorageFS extends BaseFilesystem {
     // Grow the logical size first: a flush triggered mid-write trims chunks to n.size.
     if (position + length > n.size) n.size = position + length;
     n.mtime = Date.now();
+    if (!this.isLive(n)) return length; // unlinked while open: discard (like writing to a deleted file)
     this.dirtyNodes.add(n.path);
     let done = 0;
     while (done < length) {
@@ -616,7 +652,7 @@ export class DOStorageFS extends BaseFilesystem {
     const n = this.resolve(from);
     if (!this.nodes.has(parentOf(to))) throw new FsError("ENOENT", `No such directory: ${parentOf(to)}`);
     this.flush();
-    this.storage.transactionSync(() => {
+    this.tx(() => {
       const existing = this.nodes.get(to);
       if (existing) {
         if (existing.fid === 0) {
@@ -648,16 +684,17 @@ export class DOStorageFS extends BaseFilesystem {
     if (n.fid !== 0) throw new FsError("ENOTDIR", `Not a directory: ${path}`);
     if ((this.children.get(n.path)?.size ?? 0) > 0) throw new FsError("ENOTEMPTY", `Directory not empty: ${path}`);
     this.flush();
+    this.noteChange();
     this.storage.sql.exec(`DELETE FROM fs_node WHERE path=?`, n.path);
     this.dropNode(n.path);
   }
 
   private removeFile(n: FsNode) {
     this.cowFile(n.fid);
+    this.noteChange();
     this.storage.sql.exec(`DELETE FROM fs_chunk WHERE fid=?`, n.fid);
     this.storage.sql.exec(`DELETE FROM fs_node WHERE path=?`, n.path);
     this.dropCachedFile(n.fid);
-    this.fidIndex.delete(n.fid);
     this.dropNode(n.path);
   }
 
@@ -675,26 +712,27 @@ export class DOStorageFS extends BaseFilesystem {
     }
     const keep = Math.ceil(len / CHUNK_SIZE);
     const total = Math.ceil(n.size / CHUNK_SIZE);
-    this.storage.transactionSync(() => {
+    this.tx(() => {
       const sql = this.storage.sql;
       if (keep <= total - keep) {
         // Cheaper to move the surviving chunks to a fresh file id: old chunks under the old
         // id can never be resurrected by a restore, and nothing large is copied.
+        const oldFid = n.fid;
         const newFid = this.nextFid++;
         this.setMeta("nextFid", this.nextFid);
+        n.fid = newFid;
+        this.fidIndex.delete(oldFid);
+        this.fidIndex.set(newFid, n);
         for (let i = 0; i < keep; i++) {
-          const e = this.chunk(n.fid, i);
-          const data = new Uint8Array(CHUNK_SIZE);
-          data.set(e.data);
-          const fresh: CacheEntry = { fid: newFid, idx: i, data, dirty: false };
+          const src = this.readChunkRaw(oldFid, i);
+          const fresh: CacheEntry = { fid: newFid, idx: i, data: src, dirty: false };
+          this.evict(1);
           this.cache.set(ckey(newFid, i), fresh);
           this.markDirty(fresh);
         }
-        this.cowFile(n.fid);
-        sql.exec(`DELETE FROM fs_chunk WHERE fid=?`, n.fid);
-        this.dropCachedFile(n.fid);
-        this.fidIndex.delete(n.fid);
-        n.fid = newFid;
+        this.cowFile(oldFid);
+        sql.exec(`DELETE FROM fs_chunk WHERE fid=?`, oldFid);
+        this.dropCachedFile(oldFid);
       } else {
         // Few chunks removed: write zero-length tombstones so restores cannot resurrect them.
         this.cowFile(n.fid, keep);
@@ -724,7 +762,7 @@ export class DOStorageFS extends BaseFilesystem {
     const n = this.resolve(path);
     if (n.fid === 0) throw new FsError("EISDIR", `Is a directory: ${path}`);
     this.flush();
-    this.storage.transactionSync(() => this.removeFile(n));
+    this.tx(() => this.removeFile(n));
   }
 
   utimes(path: string, _atime: number, mtime: number): void {
@@ -745,7 +783,7 @@ export class DOStorageFS extends BaseFilesystem {
     } else {
       this.flush();
       n = { path: p, fid: this.nextFid++, mode: S_IFREG | ((options?.mode ?? 0o600) & 0o7777), size: 0, mtime: Date.now() };
-      this.storage.transactionSync(() => {
+      this.tx(() => {
         this.setMeta("nextFid", this.nextFid);
         this.addNode(n!);
         this.persistNode(n!);

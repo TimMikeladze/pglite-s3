@@ -23,7 +23,7 @@ Vercel / any app ──HTTP──▶ Worker (auth, routing) ──RPC──▶ D
   Durable Object storage limit (10GB per object on Workers Paid), including WAL.
 - **Durable commits.** A query's response is released only after its writes are persisted to Durable Object
   storage (all dirty chunks are flushed in one transaction, so storage always holds a crash-consistent image).
-- **Continuous backup to R2/S3.** Changes ship ~1s after commit as compressed, immutable packs; periodic base
+- **Continuous backup to R2/S3.** Changes ship ~2s after commit as compressed, immutable packs; periodic base
   snapshots compact the chain. If an object's local storage is lost, the next request restores it from the
   bucket automatically (tested: wipe → restore → identical checksum).
 - **Fencing.** HEAD is written with conditional writes (`If-Match`). A new owner bumps the epoch; a stale or
@@ -55,7 +55,7 @@ Pick extensions at build time to trim the bundle:
 | `PGLITE_TOKEN` | — | Bearer token for the HTTP API (secret) |
 | `BUCKET` (R2 binding) | — | Replication target. Or set `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` |
 | `PGLITE_PREFIX` | `tenants` | Object key prefix; each tenant lives under `<prefix>/<tenant>/` |
-| `PGLITE_REPLICATION_DELAY_MS` | `1000` | Batch window before shipping |
+| `PGLITE_REPLICATION_DELAY_MS` | `2000` | Batch window before shipping. Each ship costs ~2–3 R2/S3 writes, so a tenant writing nonstop costs ~1–1.5 writes/s |
 | `PGLITE_REPLICATION_SLICE_MS` | `300` | Max time per replication alarm (queries wait while an alarm runs) |
 | `PGLITE_EXTENSIONS` | all bundled | Extensions to load at boot |
 | `PGLITE_CACHE_MB` | `16` | Chunk cache |
@@ -83,7 +83,11 @@ const rows = await dbFor("acme").select().from(schema.users);
 ```
 
 Plain SQL: `client.tenant("acme").query("select * from t where id = $1", [1])`, `.exec(sql)`,
-`.transaction([{ sql, params }, ...])` (atomic, one round trip), `.status()`, `.replicate({ base })`.
+`.transaction([{ sql, params }, ...])` (atomic, one round trip), `.status()`, `.replicate({ base })`,
+`.destroy()`.
+
+The client is published as compiled ESM (`npm run build:client`, run automatically on install from git), so
+Next.js on Vercel can import it without `transpilePackages`.
 
 Values come back the way node-postgres + Drizzle expect: ints/floats/bools/JSON/arrays parsed; timestamps,
 dates, `int8`, `numeric` and `bytea` as Postgres text.
@@ -101,6 +105,7 @@ All routes need `Authorization: Bearer <PGLITE_TOKEN>`; tenant ids match `[a-zA-
 | `POST /v1/tenants/:t/replicate` | `{ base? }` | ship now (optionally a full base) |
 | `POST /v1/tenants/:t/gc` | `{ minAgeMs? }` | delete unreferenced objects |
 | `POST /v1/tenants/:t/reset-from-remote` | | discard local state, restore from bucket |
+| `POST /v1/tenants/:t/destroy` | `{ confirm: "<tenant>" }` | delete the tenant locally and in the bucket |
 
 Errors: `{ error: { message, code?, detail?, hint?, position?, fenced? } }` — 400 SQL error, 401, 404,
 409 fenced, 500.
@@ -116,6 +121,12 @@ tombstones so restores can't resurrect data). All-zero chunks are stored empty. 
 are flushed in a single transaction after each query (and mid-query past 8MB dirty), which keeps on-disk state
 crash-consistent and preserves Postgres's WAL-before-data ordering.
 
+**Robustness details.** Open file handles follow renames and writes to unlinked files are discarded (no
+orphaned chunks). A first `initdb` that was interrupted is detected and redone. If the bucket is unreachable
+at startup the tenant keeps serving from local storage and replication retries; only an *empty* object
+(which must restore) fails. A conditional HEAD write whose response was lost is re-checked, so client
+retries never cause a false fence. A fenced writer closes its open cut so it stops paying copy-on-write.
+
 **Replication** (`src/replication/`). Each flush stamps chunks with a version counter. A *cut* freezes
 `(lo, hi]`; chunks overwritten while a cut is being shipped are first copied aside (copy-on-write), so a cut is
 a consistent image even though it streams out over many alarms. Layout per tenant:
@@ -127,8 +138,9 @@ a consistent image even though it streams out over many alarms. Layout per tenan
 <prefix>/<tenant>/n/<hi>-<writer>.json.gz  node table
 ```
 
-Restore = base + deltas keeping the highest version per chunk + newest node table, then Postgres crash
-recovery. A new base is taken when deltas outgrow the base; superseded objects are deleted after commit.
+Restore = base + deltas keeping the highest version per chunk (order-independent, so packs download in
+parallel) + newest node table, then Postgres crash recovery. The node table is re-uploaded only when file
+structure changes, not on every delta. A new base is taken when deltas outgrow the base; superseded objects are deleted after commit.
 
 **Workers compatibility** (`build/build-wasm.mjs`, `src/wasm/shim.ts`). Emscripten builds tiny thunk
 modules at runtime and Postgres `dlopen`s `.so` side modules; both are precompiled at build time and served by
@@ -142,7 +154,7 @@ PGlite's filesystem during startup. `pglite.wasm`'s imported memory minimum is p
 - A Durable Object does not serve requests while an alarm runs, so replication runs in short slices; while a
   large base snapshot ships, queries can wait up to ~one slice (~0.3–1s locally). Writes are slower while a
   cut is open because overwritten chunks are copied aside.
-- Replication lag is ~1s by default. Losing Durable Object storage *and* the last second of changes is the
+- Replication lag is ~2s by default. Losing Durable Object storage *and* the last second of changes is the
   worst case; committed data is durable in Durable Object storage before the response is sent.
 - Restore time grows with database size (500MB-class databases: seconds to tens of seconds).
 - Cold boot ~1–2s per tenant (WASM instantiate + Postgres startup); objects stay warm between requests.

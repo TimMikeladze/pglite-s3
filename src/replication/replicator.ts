@@ -1,4 +1,4 @@
-import type { DOStorageFS } from "../fs/do-storage-fs";
+import type { DOStorageFS, FsNode } from "../fs/do-storage-fs";
 import type { BlobStore } from "./blobstore";
 import { decodeNodes, decodePack, encodeNodes, encodePack } from "./pack";
 
@@ -31,6 +31,7 @@ export interface Head {
 
 interface ShipState {
   kind: "base" | "delta";
+  nodesHash?: string;
   lo: number;
   hi: number;
   cursor: { phase: 0 | 1; fid: number; idx: number } | null;
@@ -41,6 +42,8 @@ interface ShipState {
 
 interface RepState {
   lastHi: number;
+  /** Node table key + content hash (ignoring mtimes) of the last commit, to skip re-uploads. */
+  nodes?: { key: string; hash: string };
   ship: ShipState | null;
   fenced: string | null;
 }
@@ -55,6 +58,8 @@ export interface ReplicatorOptions {
   minRebaseBytes?: number;
   maxDeltas?: number;
   writerId?: string;
+  /** Parallel pack downloads during restore. Default 6. */
+  restoreConcurrency?: number;
   log?: (msg: string, extra?: Record<string, unknown>) => void;
 }
 
@@ -66,6 +71,13 @@ export class FencedError extends Error {
 }
 
 const pad = (n: number) => n.toString().padStart(12, "0");
+
+/** Hash of the node table's structure (paths, ids, modes, sizes), ignoring mtimes. */
+async function hashNodes(nodes: FsNode[]): Promise<string> {
+  const text = JSON.stringify(nodes.map((n) => [n.path, n.fid, n.mode, n.size]).sort((a, b) => (a[0] < b[0] ? -1 : 1)));
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
 
 export class Replicator {
   readonly fs: DOStorageFS;
@@ -85,7 +97,8 @@ export class Replicator {
       packBytes: 8 * 2 ** 20,
       rebaseRatio: 1,
       minRebaseBytes: 256 * 2 ** 20,
-      maxDeltas: 1000,
+      maxDeltas: 200,
+      restoreConcurrency: 6,
       writerId: crypto.randomUUID(),
       ...opts,
       prefix: opts.prefix.replace(/\/+$/, ""),
@@ -131,6 +144,19 @@ export class Replicator {
     };
   }
 
+  /**
+   * Conditional HEAD write. A "precondition failed" can be a false negative when a retried request
+   * already succeeded (lost response), so on failure re-read HEAD and accept it if it is ours.
+   */
+  private async putHead(next: Head, cond: { ifMatch?: string; ifNoneMatch?: "*" }): Promise<string | null> {
+    const body = JSON.stringify(next);
+    const etag = await this.store.put(this.key("HEAD"), new TextEncoder().encode(body), cond);
+    if (etag) return etag;
+    const cur = await this.store.get(this.key("HEAD"));
+    if (cur && new TextDecoder().decode(cur.body) === body) return cur.etag;
+    return null;
+  }
+
   private async readHead() {
     const got = await this.store.get(this.key("HEAD"));
     if (!got) return { head: null, etag: null };
@@ -152,18 +178,25 @@ export class Replicator {
     const t0 = Date.now();
     this.fs.wipe();
     const packs = [...(head.base?.packs ?? []), ...head.deltas.flatMap((d) => d.packs)];
+    // Packs are applied with "highest version wins", so order does not matter: fetch in parallel.
     let chunks = 0;
-    for (const key of packs) {
-      const obj = await this.store.get(key);
-      if (!obj) throw new Error(`restore: missing pack ${key} referenced by HEAD`);
-      const cs = await decodePack(obj.body);
-      this.fs.storage.transactionSync(() => this.fs.restoreChunks(cs));
-      chunks += cs.length;
-    }
+    let next = 0;
+    const worker = async () => {
+      while (next < packs.length) {
+        const key = packs[next++];
+        const obj = await this.store.get(key);
+        if (!obj) throw new Error(`restore: missing pack ${key} referenced by HEAD`);
+        const cs = await decodePack(obj.body);
+        this.fs.storage.transactionSync(() => this.fs.restoreChunks(cs));
+        chunks += cs.length;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(this.opts.restoreConcurrency, packs.length) }, worker));
     const nodesObj = await this.store.get(head.nodes);
     if (!nodesObj) throw new Error(`restore: missing node table ${head.nodes}`);
-    this.fs.restoreNodes(await decodeNodes(nodesObj.body), head.hi);
-    this.state = { lastHi: head.hi, ship: null, fenced: null };
+    const restoredNodes = await decodeNodes(nodesObj.body);
+    this.fs.restoreNodes(restoredNodes, head.hi);
+    this.state = { lastHi: head.hi, ship: null, fenced: null, nodes: { key: head.nodes, hash: await hashNodes(restoredNodes) } };
     this.save();
     this.head = head;
     this.etag = etag;
@@ -178,22 +211,17 @@ export class Replicator {
   async open() {
     const { head, etag } = await this.readHead();
     if (head) {
-      if (head.hi !== this.state.lastHi && !(this.state.ship && head.hi === this.state.ship.hi)) {
-        this.state.fenced = `remote HEAD is at ${head.hi} but local replica committed ${this.state.lastHi}; another writer owns this database`;
-        this.save();
-        throw new FencedError(this.state.fenced);
+      const committedOurShip = !!this.state.ship && head.hi === this.state.ship.hi && head.nodes === this.state.ship.nodes;
+      if (head.hi !== this.state.lastHi && !committedOurShip) {
+        return this.fence(`remote HEAD is at ${head.hi} but local replica committed ${this.state.lastHi}; another writer owns this database`);
       }
-      if (this.state.ship && head.hi === this.state.ship.hi) {
+      if (committedOurShip) {
         // We crashed after committing HEAD but before recording it locally.
-        this.finishCommitLocally(this.state.ship);
+        this.finishCommitLocally(this.state.ship!);
       }
       const next: Head = { ...head, epoch: head.epoch + 1, writer: this.opts.writerId, updatedAt: new Date().toISOString() };
-      const newEtag = await this.store.put(this.key("HEAD"), new TextEncoder().encode(JSON.stringify(next)), { ifMatch: etag! });
-      if (!newEtag) {
-        this.state.fenced = "lost the race to claim HEAD";
-        this.save();
-        throw new FencedError(this.state.fenced);
-      }
+      const newEtag = await this.putHead(next, { ifMatch: etag! });
+      if (!newEtag) return this.fence("lost the race to claim HEAD");
       this.head = next;
       this.etag = newEtag;
     } else {
@@ -205,8 +233,18 @@ export class Replicator {
     this.opened = true;
   }
 
+  /** Stop for good: record why, close any open cut (no more copy-on-write cost), throw. */
+  private fence(reason: string): never {
+    this.state.fenced = reason;
+    this.state.ship = null;
+    if (this.fs.openCut) this.fs.endCut();
+    this.save();
+    throw new FencedError(reason);
+  }
+
   private finishCommitLocally(ship: ShipState) {
     this.state.lastHi = ship.hi;
+    if (ship.nodesHash) this.state.nodes = { key: ship.nodes, hash: ship.nodesHash };
     this.state.ship = null;
     if (this.fs.openCut) this.fs.endCut();
     this.save();
@@ -228,6 +266,7 @@ export class Replicator {
   async step({ budgetMs = 20_000, forceBase = false }: { budgetMs?: number; forceBase?: boolean } = {}): Promise<{ more: boolean; committed?: number }> {
     if (this.state.fenced) throw new FencedError(this.state.fenced);
     if (!this.opened) await this.open();
+    if (this.state.fenced) throw new FencedError(this.state.fenced);
     const t0 = Date.now();
     try {
       let ship = this.state.ship;
@@ -243,9 +282,15 @@ export class Replicator {
         // Object names embed the writer id: a fenced writer can upload garbage, but can never
         // overwrite objects that the current owner's HEAD references.
         const tag = `${pad(cut.hi)}-${this.opts.writerId.slice(0, 8)}`;
-        const nodesKey = this.key("n", `${tag}.json.gz`);
-        await this.store.put(nodesKey, await encodeNodes(cut.nodes));
-        ship = { kind, lo, hi: cut.hi, cursor: { phase: 0, fid: -1, idx: -1 }, packs: [], bytes: 0, nodes: nodesKey };
+        const nodesHash = await hashNodes(cut.nodes);
+        let nodesKey: string;
+        if (this.state.nodes && this.state.nodes.hash === nodesHash && this.head?.nodes === this.state.nodes.key) {
+          nodesKey = this.state.nodes.key; // structure unchanged: reuse the committed node table
+        } else {
+          nodesKey = this.key("n", `${tag}.json.gz`);
+          await this.store.put(nodesKey, await encodeNodes(cut.nodes));
+        }
+        ship = { kind, lo, hi: cut.hi, cursor: { phase: 0, fid: -1, idx: -1 }, packs: [], bytes: 0, nodes: nodesKey, nodesHash };
         this.state.ship = ship;
         this.save();
         this.log("cut", { kind, lo, hi: cut.hi });
@@ -289,13 +334,8 @@ export class Replicator {
             deltas: [...prev.deltas, { lo: ship.lo, hi: ship.hi, packs: ship.packs, bytes: ship.bytes }],
             deltaBytes: prev.deltaBytes + ship.bytes,
           };
-    const body = new TextEncoder().encode(JSON.stringify(next));
-    const etag = await this.store.put(this.key("HEAD"), body, this.etag ? { ifMatch: this.etag } : { ifNoneMatch: "*" });
-    if (!etag) {
-      this.state.fenced = "HEAD changed underneath us (another writer committed); refusing to continue";
-      this.save();
-      throw new FencedError(this.state.fenced);
-    }
+    const etag = await this.putHead(next, this.etag ? { ifMatch: this.etag } : { ifNoneMatch: "*" });
+    if (!etag) return this.fence("HEAD changed underneath us (another writer committed); refusing to continue");
     this.head = next;
     this.etag = etag;
     this.finishCommitLocally(ship);

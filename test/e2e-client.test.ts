@@ -65,3 +65,32 @@ test.skipIf(!up)("auth and validation", async () => {
   await expect(bad.query("select 1")).rejects.toMatchObject({ status: 401 });
   await expect(client.tenant("../etc").query("select 1")).rejects.toMatchObject({ status: 400 });
 });
+
+import { migrateTenant } from "../src/client/drizzle";
+const posts = pgTable("posts", { id: serial("id").primaryKey(), title: text("title").notNull(), publishedAt: timestamp("published_at", { withTimezone: true }), views: integer("views").notNull().default(0) });
+
+test.skipIf(!up)("drizzle-kit migrations apply per tenant, idempotently", async () => {
+  const t = client.tenant(`mig-${Date.now()}`);
+  const db = drizzleTenant(t, { schema: { posts } });
+  await migrateTenant(db, t, { migrationsFolder: new URL("./fixtures/drizzle", import.meta.url).pathname });
+  await migrateTenant(db, t, { migrationsFolder: new URL("./fixtures/drizzle", import.meta.url).pathname }); // no-op
+  await db.insert(posts).values({ title: "hello", publishedAt: new Date("2026-01-02T03:04:05Z") });
+  const [p] = await db.select().from(posts);
+  expect(p).toMatchObject({ title: "hello", views: 0 });
+  expect(p.publishedAt?.toISOString()).toBe("2026-01-02T03:04:05.000Z");
+}, 120_000);
+
+test.skipIf(!up)("destroy removes the tenant everywhere", async () => {
+  const id = `del-${Date.now()}`;
+  const t = client.tenant(id);
+  await t.exec(`create table x(v int); insert into x values (42);`);
+  await t.replicate();
+  const wrong = await fetch(`${url}/v1/tenants/${id}/destroy`, { method: "POST", headers: { authorization: "Bearer dev-token" }, body: JSON.stringify({ confirm: "wrong" }) });
+  expect(wrong.status).toBe(400);
+  expect((await t.query<{ v: number }>(`select v from x`)).rows[0].v).toBe(42); // still there
+  const r = await t.destroy();
+  expect(r.destroyed).toBe(id);
+  expect(r.objectsDeleted).toBeGreaterThan(0);
+  // a fresh database comes up empty (nothing restored from the bucket)
+  await expect(t.query(`select * from x`)).rejects.toMatchObject({ code: "42P01" });
+}, 120_000);

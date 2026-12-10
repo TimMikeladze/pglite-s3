@@ -25,11 +25,9 @@ const toU8 = (b: any): Uint8Array =>
       ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength)
       : new Uint8Array(b);
 
-export const EXT_SCHEME = "pglite-ext:";
-
 let installed = false;
 
-export function installWasmShim(precompiled: PrecompiledTable, extensionBundles: Record<string, ArrayBuffer> = {}) {
+export function installWasmShim(precompiled: PrecompiledTable) {
   if (installed) return;
   installed = true;
   const W = WebAssembly as any;
@@ -65,15 +63,4 @@ export function installWasmShim(precompiled: PrecompiledTable, extensionBundles:
   if (W.instantiateStreaming)
     W.instantiateStreaming = async (r: any, imports?: any) => W.instantiate(await (await r).arrayBuffer(), imports);
 
-  const origFetch = globalThis.fetch.bind(globalThis);
-  globalThis.fetch = (async (input: any, init?: any) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url;
-    if (typeof url === "string" && url.startsWith(EXT_SCHEME)) {
-      const name = url.slice(EXT_SCHEME.length).replace(/^\/+/, "");
-      const bundle = extensionBundles[name];
-      if (!bundle) return new Response(`extension ${name} not bundled`, { status: 404 });
-      return new Response(bundle, { headers: { "content-type": "application/gzip" } });
-    }
-    return origFetch(input, init);
-  }) as typeof fetch;
 }

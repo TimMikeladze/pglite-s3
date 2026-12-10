@@ -143,3 +143,48 @@ test("rebase compacts deltas and deletes superseded objects", async () => {
   const r = await restoreInto(store, "t/rb");
   expect(await checksum(r.pg)).toEqual(await checksum(pg));
 }, 300_000);
+
+test("lost response on HEAD write does not cause a false fence", async () => {
+  const store = new MemoryStore();
+  const { fs, pg } = await boot();
+  const rep = new Replicator(fs, store, { prefix: "t/lost" });
+  await pg.exec(`create table t(id int primary key, v text); insert into t values (1, 'a');`);
+  await drain(rep);
+  // the next HEAD write succeeds on the server but the client sees a failure and "retries"
+  const realPut = store.put.bind(store);
+  let armed = true;
+  store.put = async (key, body, cond) => {
+    const etag = await realPut(key, body, cond);
+    if (armed && key.endsWith("/HEAD") && etag) {
+      armed = false;
+      return realPut(key, body, cond); // the retry hits a changed etag -> precondition failed
+    }
+    return etag;
+  };
+  await pg.exec(`insert into t values (2, 'b')`);
+  await drain(rep);
+  expect(rep.fenced).toBeNull();
+  await pg.exec(`insert into t values (3, 'c')`);
+  await drain(rep);
+  store.put = realPut;
+  const r = await restoreInto(store, "t/lost");
+  expect((await r.pg.query<{ v: string }>(`select string_agg(v, ',' order by id) v from t`)).rows[0].v).toBe("a,b,c");
+}, 300_000);
+
+test("node table is not re-uploaded when only data changed", async () => {
+  const store = new MemoryStore();
+  const { fs, pg } = await boot();
+  const rep = new Replicator(fs, store, { prefix: "t/nodes" });
+  await pg.exec(`create table t(id int primary key, v text); insert into t select g, 'x' from generate_series(1, 1000) g;`);
+  await pg.exec(`checkpoint`);
+  await drain(rep);
+  await pg.exec(`update t set v = 'y' where id = 1`); // in-place page change, no file growth
+  await pg.exec(`checkpoint`);
+  await drain(rep);
+  await pg.exec(`update t set v = 'z' where id = 1`);
+  await drain(rep);
+  const nodeFiles = [...store.objects.keys()].filter((k) => k.startsWith("t/nodes/n/"));
+  expect(nodeFiles.length).toBe(1); // older ones are GC'd or reused
+  const r = await restoreInto(store, "t/nodes");
+  expect((await r.pg.query<{ v: string }>(`select v from t where id = 1`)).rows[0].v).toBe("z");
+}, 300_000);

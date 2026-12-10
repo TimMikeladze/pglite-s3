@@ -27,7 +27,7 @@ export interface PgliteEnv {
   S3_SECRET_ACCESS_KEY?: string;
   /** Key prefix under which tenants live. Default "tenants". */
   PGLITE_PREFIX?: string;
-  /** Delay before shipping changes to object storage. Default 1000ms. */
+  /** Batch window before shipping changes to object storage. Default 2000ms. */
   PGLITE_REPLICATION_DELAY_MS?: string;
   /** Comma-separated extensions to load at boot (must be bundled). Default: all bundled. */
   PGLITE_EXTENSIONS?: string;
@@ -89,9 +89,14 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
 
   // ------------------------------------------------------------------ lifecycle
 
+  /**
+   * Open local storage, restoring from object storage when this object is empty.
+   * Not wrapped in blockConcurrencyWhile (which resets the object after 30s): a multi-GB restore
+   * can take longer. Concurrent callers share the same promise instead.
+   */
   private ensureStorage(tenant: string): Promise<void> {
     if (!TENANT_RE.test(tenant)) return Promise.reject(new Error(`invalid tenant id "${tenant}"`));
-    this.storageReady ??= this.ctx.blockConcurrencyWhile(async () => {
+    this.storageReady ??= (async () => {
       const storage = fromDurableObjectStorage(this.ctx.storage as any);
       const cacheBytes = Number(this.env.PGLITE_CACHE_MB ?? 16) * 2 ** 20;
       const fs = new DOStorageFS(storage, { cacheBytes, maxDirtyBytes: cacheBytes / 2, onFlush: () => this.scheduleReplication() });
@@ -106,16 +111,30 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
           packBytes: 2 * 2 ** 20,
           log: (m, x) => console.log(`[pglite-s3 ${tenant}] ${m}`, x ?? ""),
         });
-        if (fs.isEmpty() && (await this.rep.remoteExists())) await this.rep.restore();
+        // An empty object must know whether the bucket holds this tenant; if the bucket is
+        // unreachable we fail rather than create a fresh database that would diverge.
+        if (fs.isEmpty() && (await this.rep.remoteExists())) {
+          await this.rep.restore();
+          fs.putMeta("tenant", tenant);
+          fs.putMeta("pg_ready", 1);
+        }
         try {
           await this.rep.open();
         } catch (e) {
-          if (!(e instanceof FencedError)) throw e;
-          this.fencedReason = e.message;
+          if (e instanceof FencedError) this.fencedReason = e.message;
+          // Otherwise (bucket briefly unreachable): keep serving from local storage, which is the
+          // primary copy; the next replication step retries the claim.
+          else console.error(`[pglite-s3 ${tenant}] could not reach object storage at startup`, String(e));
         }
       }
+      // A first initdb that was interrupted leaves a partial PGDATA that can never boot.
+      if (!fs.isEmpty() && !fs.getMeta("pg_ready") && !(this.rep && this.rep.status().lastHi > 0)) {
+        console.warn(`[pglite-s3 ${tenant}] discarding partially initialized database`);
+        fs.wipe();
+        fs.putMeta("tenant", tenant);
+      }
       this.fs = fs;
-    }).catch((e) => {
+    })().catch((e) => {
       this.storageReady = undefined;
       throw e;
     });
@@ -126,7 +145,7 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
     this.pgReady ??= (async () => {
       await this.ensureStorage(tenant);
       return this.ctx.blockConcurrencyWhile(async () => {
-        installWasmShim(wasm.PRECOMPILED, wasm.EXTENSION_BUNDLES);
+        installWasmShim(wasm.PRECOMPILED);
         const t0 = Date.now();
         const names = (this.env.PGLITE_EXTENSIONS ?? manifest.extensions.join(","))
           .split(",").map((s) => s.trim()).filter(Boolean);
@@ -141,6 +160,7 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
           extensions: bundledExtensions(names, wasm.EXTENSION_BUNDLES),
         });
         this.bootMs = Date.now() - t0;
+        if (!this.fs!.getMeta("pg_ready")) this.fs!.putMeta("pg_ready", 1);
         this.pg = pg;
         return pg;
       });
@@ -161,7 +181,7 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
   private scheduleReplication(delayMs?: number) {
     if (!this.rep || this.alarmSet) return;
     this.alarmSet = true;
-    const delay = delayMs ?? Number(this.env.PGLITE_REPLICATION_DELAY_MS ?? 1000);
+    const delay = delayMs ?? Number(this.env.PGLITE_REPLICATION_DELAY_MS ?? 2000);
     void this.ctx.storage.setAlarm(Date.now() + delay);
   }
 
@@ -264,6 +284,42 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
   }
 
   /**
+   * Permanently delete this tenant: local storage and every object under its bucket prefix.
+   * `confirm` must equal the tenant id.
+   */
+  destroy(tenant: string, confirm: string) {
+    return this.run(async () => {
+      if (confirm !== tenant) throw new Error(`refusing to destroy: pass confirm="${tenant}"`);
+      if (!TENANT_RE.test(tenant)) throw new Error(`invalid tenant id "${tenant}"`);
+      // Deliberately not ensureStorage(): that could restore the whole database just to delete it.
+      await this.pg?.close().catch(() => {});
+      let deleted = 0;
+      const store = storeFromEnv(this.env);
+      if (store) {
+        const prefix = `${(this.env.PGLITE_PREFIX ?? "tenants").replace(/\/+$/, "")}/${tenant}/`;
+        const keys = (await store.list(prefix)).map((o) => o.key);
+        // HEAD first: once it is gone the tenant no longer exists (a fresh object will not restore
+        // it). If we crash before the rest is deleted, the leftovers are unreferenced garbage.
+        const head = keys.filter((k) => k.endsWith("/HEAD"));
+        const rest = keys.filter((k) => !k.endsWith("/HEAD"));
+        await store.delete(head);
+        await store.delete(rest);
+        deleted = keys.length;
+      }
+      await this.ctx.storage.deleteAlarm();
+      await this.ctx.storage.deleteAll();
+      this.pg = undefined;
+      this.pgReady = undefined;
+      this.fs = undefined;
+      this.rep = null;
+      this.storageReady = undefined;
+      this.fencedReason = null;
+      this.alarmSet = false;
+      return { destroyed: tenant, objectsDeleted: deleted };
+    });
+  }
+
+  /**
    * Throw away local state and restore from object storage. Use after a fencing event to make
    * this object follow the copy in the bucket.
    */
@@ -276,6 +332,8 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
       this.pgReady = undefined;
       const ok = await this.rep.restore();
       if (!ok) throw new Error("nothing to restore: no HEAD in object storage");
+      this.fs!.putMeta("tenant", tenant);
+      this.fs!.putMeta("pg_ready", 1);
       this.fencedReason = null;
       await this.rep.open();
       return this.rep.status();

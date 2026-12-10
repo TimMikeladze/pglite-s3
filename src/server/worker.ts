@@ -11,6 +11,7 @@ import type { RpcResult } from "../types";
  *   POST /v1/tenants/:tenant/replicate    { base? }                      -> replication status
  *   POST /v1/tenants/:tenant/gc           { minAgeMs? }                  -> { deleted }
  *   POST /v1/tenants/:tenant/reset-from-remote                           -> replication status
+ *   POST /v1/tenants/:tenant/destroy      { confirm: <tenant> }          -> { destroyed, objectsDeleted }
  *   GET  /healthz
  *
  * Errors: { error: { message, code?, detail?, hint?, position?, fenced? } } with 400 (SQL),
@@ -31,7 +32,7 @@ async function safeEqual(a: string, b: string) {
 
 function reply<T>(r: RpcResult<T>) {
   if (r.ok) return json(r.result);
-  const status = r.error.fenced ? 409 : r.error.code ? 400 : /invalid tenant|holds tenant/.test(r.error.message) ? 400 : 500;
+  const status = r.error.fenced ? 409 : r.error.code ? 400 : /invalid tenant|holds tenant|refusing to destroy/.test(r.error.message) ? 400 : 500;
   return json({ error: r.error }, status);
 }
 
@@ -51,7 +52,12 @@ export async function handleRequest(req: Request, env: PgliteEnv): Promise<Respo
 
   const m = /^\/v1\/tenants\/([^/]+)\/([a-z-]+)$/.exec(url.pathname);
   if (!m) return json({ error: { message: "not found" } }, 404);
-  const tenant = decodeURIComponent(m[1]);
+  let tenant: string;
+  try {
+    tenant = decodeURIComponent(m[1]);
+  } catch {
+    return json({ error: { message: "invalid tenant id" } }, 400);
+  }
   const action = m[2];
   const stub = tenantStub(env, tenant);
   let body: any = {};
@@ -73,8 +79,12 @@ export async function handleRequest(req: Request, env: PgliteEnv): Promise<Respo
         return reply(await stub.query(tenant, need("sql"), body.params ?? [], { rowMode: body.rowMode }));
       case "POST exec":
         return reply(await stub.exec(tenant, need("sql")));
-      case "POST transaction":
-        return reply(await stub.transaction(tenant, need("statements"), { rowMode: body.rowMode }));
+      case "POST transaction": {
+        const st = need("statements");
+        if (!Array.isArray(st) || st.some((x: any) => typeof x?.sql !== "string"))
+          return json({ error: { message: `"statements" must be an array of { sql, params? }` } }, 400);
+        return reply(await stub.transaction(tenant, st, { rowMode: body.rowMode }));
+      }
       case "GET status":
         return reply(await stub.status(tenant));
       case "POST replicate":
@@ -83,6 +93,8 @@ export async function handleRequest(req: Request, env: PgliteEnv): Promise<Respo
         return reply(await stub.collectGarbage(tenant, { minAgeMs: body.minAgeMs }));
       case "POST reset-from-remote":
         return reply(await stub.resetFromRemote(tenant));
+      case "POST destroy":
+        return reply(await stub.destroy(tenant, need("confirm")));
       default:
         return json({ error: { message: `unknown route ${req.method} ${action}` } }, 404);
     }

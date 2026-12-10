@@ -73,6 +73,11 @@ export class TenantClient {
     return this.call<{ deleted: number }>("POST", "gc", opts);
   }
 
+  /** Permanently delete this tenant (local storage + bucket objects). */
+  destroy() {
+    return this.call<{ destroyed: string; objectsDeleted: number }>("POST", "destroy", { confirm: this.tenant });
+  }
+
   resetFromRemote() {
     return this.call<Record<string, unknown>>("POST", "reset-from-remote", {});
   }
