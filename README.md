@@ -152,13 +152,11 @@ each flush, the changes are appended to `<prefix>/<tenant>/j/` in S3 before the 
 
 Setup, IAM and the MicroVM image: `deploy/aws/README.md`.
 
-For a single host without MicroVMs, `bun run deploy:aws` builds the root `Dockerfile` and runs it as one
-Fargate task behind a load balancer (ECS Express Mode), with the journal in a general purpose bucket
-(`PGLITE_JOURNAL=objects`). It creates the bucket, the token (SSM `/pglite-s3/token`, printed once), the
-IAM roles, the ECR repository and the service, then prints `PGLITE_URL`. Re-running it rolls out a new
-image. `bun run deploy:aws --dry-run` builds the image and prints the service request without creating
-anything. The service is pinned to one task: two tasks would take each tenant over from each other on
-every request.
+For a single host without MicroVMs, `bun run deploy:aws` builds the root `Dockerfile` for ARM and runs it on
+one EC2 instance (t4g.small) with Caddy in front for HTTPS, about $18/month. `bun run deploy:aws:fargate` runs
+it as one Fargate task behind a load balancer instead, about $65–70/month. Both keep the journal in S3
+(`PGLITE_JOURNAL=objects`), create what they need on first run and roll out a new image when re-run. Details
+and prices: `deploy/aws/README.md`.
 
 | Var (host) | Default | |
 |---|---|---|
@@ -167,6 +165,7 @@ every request.
 | `PGLITE_DATA_DIR` | in memory | Local SQLite files. Optional with a journal |
 | `PGLITE_HOST_TENANT` | — | Serve one tenant only (set by the router per MicroVM) |
 | `PGLITE_IDLE_EXIT_MS` | — | Exit when idle; the router starts a new host on the next request |
+| `PGLITE_TENANT_IDLE_MS` | `60000` | Close a tenant's Postgres after this long without requests (`0`: never). Needs `PGLITE_DATA_DIR` or a journal to reopen from; in-memory tenants without one stay open |
 
 ## Using it from Vercel
 

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Deploys the Bun host (root Dockerfile) as one Fargate task behind a load balancer, using
-# ECS Express Mode. Safe to re-run: creates what is missing, then rolls out the new image.
+# Deploys the Bun host to one ARM EC2 instance (t4g.small by default) with Caddy in front for HTTPS.
+# Safe to re-run: creates what is missing, then rolls out the new image over SSM.
 #   bun run deploy:aws
-#   AWS_REGION=eu-west-1 PGLITE_NAME=pglite-staging bun run deploy:aws
-#   bun run deploy:aws --dry-run    # build the image and print the service request, create nothing
+#   PGLITE_DOMAIN=db.example.com bun run deploy:aws   # your own domain (A record -> the printed IP)
+#   bun run deploy:aws --dry-run                      # build the image, check the launch request, create nothing
 #
-# Every commit is appended to S3 before it is acknowledged (PGLITE_JOURNAL=objects), so the task
-# needs no durable disk; a replaced task recovers each tenant from the bucket on first request.
+# Without PGLITE_DOMAIN the endpoint is https://<elastic-ip> with a 6-day Let's Encrypt IP
+# certificate that Caddy renews. Every commit is appended to S3 before it is acknowledged
+# (PGLITE_JOURNAL=objects), so a lost instance or disk loses nothing: re-run this script.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,56 +17,37 @@ for a in "$@"; do [[ $a == --dry-run ]] && dry=1; done
 name=${PGLITE_NAME:-pglite-s3}
 region=${AWS_REGION:-$(aws configure get region || true)}
 region=${region:-us-east-1}
+export AWS_REGION=$region AWS_PAGER=""
 account=$(aws sts get-caller-identity --query Account --output text)
 bucket=${PGLITE_BUCKET:-$name-$account-$region}
 repo=$account.dkr.ecr.$region.amazonaws.com/$name
 tag=$(git rev-parse --short HEAD)$(git diff --quiet -- src Dockerfile package.json || echo -dirty)-$(date +%s)
-param=/$name/token
-cpu=${PGLITE_CPU:-1024}
-memory=${PGLITE_MEMORY:-2048}
-export AWS_REGION=$region AWS_PAGER=""
+type=${PGLITE_INSTANCE_TYPE:-t4g.small}
+journal=${PGLITE_JOURNAL:-objects}
+[[ $journal == off ]] && journal=""
+domain=${PGLITE_DOMAIN:-}
 
 log() { printf '\n== %s\n' "$*"; }
 
-# Fargate in Express Mode runs x86_64.
-log "build $repo:$tag"
-docker buildx build --platform linux/amd64 -t "$repo:$tag" --load .
+log "build $repo:$tag (arm64)"
+docker buildx build --platform linux/arm64 -t "$repo:$tag" --load .
 
-role_arn() { echo "arn:aws:iam::$account:role/$1"; }
-ecs_trust='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs-tasks.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
-infra_trust='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
-
-request() {
-  cat <<JSON
-{
-  "serviceName": "$name",
-  "cluster": "default",
-  "infrastructureRoleArn": "$(role_arn "$name-infra")",
-  "executionRoleArn": "$(role_arn "$name-execution")",
-  "taskRoleArn": "$(role_arn "$name-task")",
-  "healthCheckPath": "/healthz",
-  "cpu": "$cpu",
-  "memory": "$memory",
-  "primaryContainer": {
-    "image": "$repo:$tag",
-    "containerPort": 8080,
-    "environment": [
-      { "name": "PGLITE_JOURNAL", "value": "objects" },
-      { "name": "S3_BUCKET", "value": "$bucket" },
-      { "name": "S3_REGION", "value": "$region" },
-      { "name": "PGLITE_DATA_DIR", "value": "/data" }
-    ],
-    "secrets": [{ "name": "PGLITE_TOKEN", "valueFrom": "arn:aws:ssm:$region:$account:parameter$param" }]
-  },
-  "scalingTarget": { "minTaskCount": 1, "maxTaskCount": 1 }
-}
-JSON
-}
+ami=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 --query Parameter.Value --output text)
+launch_args=(
+  --image-id "$ami" --instance-type "$type"
+  --metadata-options "HttpTokens=required,HttpPutResponseHopLimit=2,HttpEndpoint=enabled"
+  --credit-specification CpuCredits=standard
+  --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeSize=20,VolumeType=gp3,DeleteOnTermination=true}'
+)
 
 if (( dry )); then
-  log "dry run: service request (nothing created)"
-  request
-  exit 0
+  log "dry run: launch request (nothing created)"
+  out=$(aws ec2 run-instances --dry-run "${launch_args[@]}" 2>&1 || true)
+  echo "$out"
+  [[ $out == *DryRunOperation* ]] && exit 0
+  # The real run creates the default VPC first; the dry run can't launch without one.
+  [[ $out == *VPCIdNotSpecified* ]] && { echo "(no default VPC yet: the real run creates one)"; exit 0; }
+  exit 1
 fi
 
 log "bucket s3://$bucket"
@@ -74,43 +56,14 @@ if ! aws s3api head-bucket --bucket "$bucket" 2>/dev/null; then
   else aws s3api create-bucket --bucket "$bucket" --create-bucket-configuration "LocationConstraint=$region" >/dev/null; fi
 fi
 
-log "token (SSM $param)"
+log "token (SSM /$name/token)"
 generated=""
 if [[ -n ${PGLITE_TOKEN:-} ]]; then
-  aws ssm put-parameter --name "$param" --type SecureString --value "$PGLITE_TOKEN" --overwrite >/dev/null
-elif ! aws ssm get-parameter --name "$param" >/dev/null 2>&1; then
+  aws ssm put-parameter --name "/$name/token" --type SecureString --value "$PGLITE_TOKEN" --overwrite >/dev/null
+elif ! aws ssm get-parameter --name "/$name/token" >/dev/null 2>&1; then
   generated=$(openssl rand -hex 32)
-  aws ssm put-parameter --name "$param" --type SecureString --value "$generated" >/dev/null
+  aws ssm put-parameter --name "/$name/token" --type SecureString --value "$generated" >/dev/null
 fi
-
-log "IAM roles"
-ensure_role() { # name trust
-  aws iam get-role --role-name "$1" >/dev/null 2>&1 || {
-    aws iam create-role --role-name "$1" --assume-role-policy-document "$2" >/dev/null
-    created_role=1
-  }
-}
-created_role=""
-ensure_role "$name-infra" "$infra_trust"
-aws iam attach-role-policy --role-name "$name-infra" \
-  --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSInfrastructureRoleforExpressGatewayServices
-ensure_role "$name-execution" "$ecs_trust"
-aws iam attach-role-policy --role-name "$name-execution" \
-  --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
-aws iam put-role-policy --role-name "$name-execution" --policy-name token --policy-document \
-  "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"ssm:GetParameters\",\"Resource\":\"arn:aws:ssm:$region:$account:parameter$param\"}]}"
-ensure_role "$name-task" "$ecs_trust"
-aws iam put-role-policy --role-name "$name-task" --policy-name bucket --policy-document \
-  "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:DeleteObject\"],\"Resource\":\"arn:aws:s3:::$bucket/*\"},{\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"arn:aws:s3:::$bucket\"}]}"
-# New roles take a few seconds before ECS can assume them.
-[[ -n $created_role ]] && sleep 15
-
-log "network"
-if [[ -z $(aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text | grep -v None) ]]; then
-  # Express Mode places the service in the default VPC.
-  aws ec2 create-default-vpc >/dev/null
-fi
-aws ecs create-cluster --cluster-name default >/dev/null
 
 log "push image"
 aws ecr describe-repositories --repository-names "$name" >/dev/null 2>&1 ||
@@ -118,36 +71,116 @@ aws ecr describe-repositories --repository-names "$name" >/dev/null 2>&1 ||
 aws ecr get-login-password | docker login --username AWS --password-stdin "${repo%%/*}" >/dev/null
 docker push -q "$repo:$tag"
 
-service_arn="arn:aws:ecs:$region:$account:service/default/$name"
-req=$(mktemp); trap 'rm -f "$req"' EXIT
-if aws ecs describe-express-gateway-service --service-arn "$service_arn" --query 'service.status.statusCode' --output text 2>/dev/null | grep -qv INACTIVE; then
-  log "update service $name"
-  request | bun -e '
-    const r = JSON.parse(await Bun.stdin.text());
-    for (const k of ["serviceName", "cluster", "infrastructureRoleArn"]) delete r[k];
-    console.log(JSON.stringify({ serviceArn: process.argv[1], ...r }));' "$service_arn" > "$req"
-  aws ecs update-express-gateway-service --cli-input-json "file://$req" >/dev/null
-else
-  log "create service $name"
-  request > "$req"
-  aws ecs create-express-gateway-service --cli-input-json "file://$req" >/dev/null
+log "IAM role $name-ec2"
+role=$name-ec2
+if ! aws iam get-role --role-name "$role" >/dev/null 2>&1; then
+  aws iam create-role --role-name "$role" --assume-role-policy-document \
+    '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}' >/dev/null
+fi
+aws iam attach-role-policy --role-name "$role" --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+aws iam attach-role-policy --role-name "$role" --policy-arn arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+aws iam put-role-policy --role-name "$role" --policy-name pglite --policy-document "$(cat <<JSON
+{"Version":"2012-10-17","Statement":[
+  {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::$bucket/*"},
+  {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::$bucket"},
+  {"Effect":"Allow","Action":"ssm:GetParameter","Resource":"arn:aws:ssm:$region:$account:parameter/$name/*"}
+]}
+JSON
+)"
+if ! aws iam get-instance-profile --instance-profile-name "$role" >/dev/null 2>&1; then
+  aws iam create-instance-profile --instance-profile-name "$role" >/dev/null
+  aws iam add-role-to-instance-profile --instance-profile-name "$role" --role-name "$role"
 fi
 
-log "waiting for the service (a first deploy provisions a load balancer)"
-url=""
-for _ in $(seq 1 90); do
-  url=$(aws ecs describe-express-gateway-service --service-arn "$service_arn" \
-    --query 'service.activeConfigurations[0].ingressPaths[0].endpoint' --output text 2>/dev/null || true)
-  if [[ -n $url && $url != None ]]; then
-    [[ $url == http* ]] || url="https://$url"
-    curl -sf "$url/healthz" >/dev/null 2>&1 && break
-  fi
+log "network"
+vpc=$(aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)
+if [[ $vpc == None ]]; then
+  vpc=$(aws ec2 create-default-vpc --query Vpc.VpcId --output text)
+fi
+sg=$(aws ec2 describe-security-groups --filters Name=vpc-id,Values="$vpc" Name=group-name,Values="$name" --query 'SecurityGroups[0].GroupId' --output text)
+if [[ $sg == None ]]; then
+  sg=$(aws ec2 create-security-group --vpc-id "$vpc" --group-name "$name" --description "$name: HTTP and HTTPS" --query GroupId --output text)
+  for port in 80 443; do
+    aws ec2 authorize-security-group-ingress --group-id "$sg" --ip-permissions \
+      "IpProtocol=tcp,FromPort=$port,ToPort=$port,IpRanges=[{CidrIp=0.0.0.0/0}],Ipv6Ranges=[{CidrIpv6=::/0}]" >/dev/null
+  done
+fi
+alloc=$(aws ec2 describe-addresses --filters Name=tag:Name,Values="$name" --query 'Addresses[0].AllocationId' --output text)
+if [[ $alloc == None ]]; then
+  alloc=$(aws ec2 allocate-address --domain vpc --tag-specifications "ResourceType=elastic-ip,Tags=[{Key=Name,Value=$name}]" --query AllocationId --output text)
+fi
+ip=$(aws ec2 describe-addresses --allocation-ids "$alloc" --query 'Addresses[0].PublicIp' --output text)
+host=${domain:-$ip}
+[[ -n $domain ]] && echo "Point an A record for $domain at $ip (Caddy needs it to get a certificate)."
+
+aws ssm put-parameter --name "/$name/image" --type String --value "$repo:$tag" --overwrite >/dev/null
+envfile=$(cat <<ENV
+NAME=$name
+HOST=$host
+IMAGE=$repo:$tag
+CADDY_TLS=$([[ -n $domain ]] && echo domain || echo ip)
+S3_BUCKET=$bucket
+S3_REGION=$region
+PGLITE_JOURNAL=$journal
+ENV
+)
+up=$(base64 < deploy/aws/ec2/up.sh | tr -d '\n')
+env64=$(printf '%s\n' "$envfile" | base64 | tr -d '\n')
+install="mkdir -p /opt/pglite && echo $env64 | base64 -d > /opt/pglite/env && echo $up | base64 -d > /opt/pglite/up.sh && chmod +x /opt/pglite/up.sh && /opt/pglite/up.sh"
+
+instance=$(aws ec2 describe-instances --filters Name=tag:Name,Values="$name" Name=instance-state-name,Values=pending,running,stopping,stopped \
+  --query 'Reservations[0].Instances[0].InstanceId' --output text)
+
+if [[ $instance == None ]]; then
+  log "launch $type"
+  userdata=$(mktemp); trap 'rm -f "$userdata" "$userdata.err"' EXIT
+  cat > "$userdata" <<UD
+#!/bin/bash
+set -euxo pipefail
+dnf install -y docker
+systemctl enable --now docker
+# Swap absorbs a burst of tenants opening at once instead of the OOM killer.
+if [[ ! -f /swapfile ]]; then fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile && echo '/swapfile none swap sw 0 0' >> /etc/fstab; fi
+$install
+UD
+  for attempt in 1 2 3 4 5 6; do
+    # A new instance profile takes a few seconds before EC2 accepts it.
+    if instance=$(aws ec2 run-instances "${launch_args[@]}" --security-group-ids "$sg" \
+        --iam-instance-profile Name="$role" --user-data "file://$userdata" \
+        --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$name}]" \
+        --query 'Instances[0].InstanceId' --output text 2>"$userdata.err"); then break; fi
+    grep -q "Invalid IAM Instance Profile" "$userdata.err" || { cat "$userdata.err"; exit 1; }
+    sleep 10
+  done
+  aws ec2 wait instance-running --instance-ids "$instance"
+  aws ec2 associate-address --allocation-id "$alloc" --instance-id "$instance" >/dev/null
+else
+  log "redeploy to $instance"
+  [[ $(aws ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].State.Name' --output text) == running ]] ||
+    { aws ec2 start-instances --instance-ids "$instance" >/dev/null; aws ec2 wait instance-running --instance-ids "$instance"; }
+  aws ec2 associate-address --allocation-id "$alloc" --instance-id "$instance" >/dev/null
+  cmd=$(aws ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript \
+    --parameters "$(bun -e 'console.log(JSON.stringify({ commands: [process.argv[1]] }))' "$install")" \
+    --query Command.CommandId --output text)
+  aws ssm wait command-executed --command-id "$cmd" --instance-id "$instance" || true
+  aws ssm get-command-invocation --command-id "$cmd" --instance-id "$instance" \
+    --query '[Status,StandardOutputContent,StandardErrorContent]' --output text
+fi
+
+log "waiting for https://$host (first boot installs Docker and gets a certificate)"
+for _ in $(seq 1 60); do
+  curl -sf -m 5 "https://$host/healthz" >/dev/null 2>&1 && break
   sleep 10
 done
+if ! curl -sf -m 5 "https://$host/healthz" >/dev/null 2>&1; then
+  echo "https://$host/healthz is not answering. Last console output:"
+  aws ec2 get-console-output --instance-id "$instance" --latest --query Output --output text | tail -40
+  exit 1
+fi
 
 echo
-echo "PGLITE_URL=$url"
+echo "PGLITE_URL=https://$host"
 if [[ -n $generated ]]; then
   echo "PGLITE_TOKEN=$generated"
-  echo "Generated on first deploy, stored in SSM $param. Put both in your app's env."
+  echo "Generated on first deploy, stored in SSM /$name/token. Put both in your app's env."
 fi

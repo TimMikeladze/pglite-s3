@@ -19,6 +19,11 @@ export interface HostEnv extends EngineEnv {
   PGLITE_MICROVM?: string;
   /** Exit after this long without requests (the router starts a new host on demand). */
   PGLITE_IDLE_EXIT_MS?: string;
+  /**
+   * Close a tenant's Postgres after this long without requests (default 60000, 0 = never), so
+   * memory follows the active tenants rather than every tenant touched since the host started.
+   */
+  PGLITE_TENANT_IDLE_MS?: string;
   /** Packs/indexes/HEAD bucket. With S3_ENDPOINT: any S3-compatible API; without: AWS via the SDK. */
   S3_BUCKET?: string;
   S3_ENDPOINT?: string;
@@ -52,6 +57,12 @@ interface Slot {
   gate: Promise<void> | null;
   timer: ReturnType<typeof setTimeout> | null;
   due: number;
+  storage: ReturnType<typeof bunSqliteStorage>;
+  /** Calls in flight and replication ticks running; the slot is closed only at zero. */
+  busy: number;
+  last: number;
+  /** Set while the slot is being closed: calls wait, then open a new slot. */
+  closing: Promise<void> | null;
 }
 
 const ENGINE_METHODS = [
@@ -70,6 +81,8 @@ export class TenantHost {
   /** This host's id in the router's registry (the MicroVM id, or pid-<pid> for local processes). */
   hostId = `pid-${process.pid}`;
   private idleTimer: ReturnType<typeof setInterval> | null = null;
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly reopenable: boolean;
   readonly store: BlobStore | null;
   readonly journalStore: BlobStore | null;
 
@@ -88,13 +101,48 @@ export class TenantHost {
         if (this.inflight === 0 && Date.now() - this.lastRequest > idle) void this.shutdown().then(() => this.onIdleExit?.());
       }, Math.min(idle, 1000));
     }
+    const tenantIdle = Number(env.PGLITE_TENANT_IDLE_MS ?? 60_000);
+    // In memory without a journal, a closed tenant would be gone: keep those open.
+    this.reopenable = !!env.PGLITE_DATA_DIR || !!(env.PGLITE_JOURNAL && this.journalStore);
+    if (tenantIdle > 0 && this.reopenable && !env.PGLITE_HOST_TENANT) {
+      this.sweepTimer = setInterval(() => void this.closeIdle(tenantIdle), Math.min(tenantIdle, 10_000));
+      this.sweepTimer.unref?.();
+    }
+  }
+
+  /** Close tenants idle for `ms`: Postgres shut down, commits durable, SQLite file closed. */
+  async closeIdle(ms: number) {
+    if (!this.reopenable) return;
+    const now = Date.now();
+    for (const [tenant, slot] of this.slots) {
+      if (slot.closing || slot.busy || slot.gate || slot.timer || now - slot.last < ms) continue;
+      slot.closing = (async () => {
+        try {
+          await slot.engine.close();
+        } catch (e) {
+          console.warn(`[pglite-s3 ${tenant}] close failed`, String(e));
+        }
+        slot.storage.db.close();
+        this.slots.delete(tenant);
+      })();
+      await slot.closing;
+    }
+  }
+
+  /** The tenant's open slot, waiting out a close in progress. */
+  private async live(tenant: string): Promise<Slot> {
+    for (;;) {
+      const s = this.slot(tenant);
+      if (!s.closing) return s;
+      await s.closing;
+    }
   }
 
   private slot(tenant: string): Slot {
     let s = this.slots.get(tenant);
     if (s) return s;
     const storage = bunSqliteStorage(this.env.PGLITE_DATA_DIR ? join(this.env.PGLITE_DATA_DIR, `${tenant}.sqlite`) : ":memory:");
-    const slot: Slot = { engine: undefined as unknown as TenantEngine, gate: null, timer: null, due: 0 };
+    const slot: Slot = { engine: undefined as unknown as TenantEngine, gate: null, timer: null, due: 0, storage, busy: 0, last: Date.now(), closing: null };
     slot.engine = new TenantEngine(
       {
         storage,
@@ -117,8 +165,13 @@ export class TenantHost {
           slot.due = due;
           slot.timer = setTimeout(async () => {
             slot.timer = null;
-            while (slot.gate) await slot.gate;
-            await slot.engine.tick().catch((e) => console.error(`[pglite-s3 ${tenant}] tick failed`, e));
+            slot.busy++;
+            try {
+              while (slot.gate) await slot.gate;
+              await slot.engine.tick().catch((e) => console.error(`[pglite-s3 ${tenant}] tick failed`, e));
+            } finally {
+              slot.busy--;
+            }
           }, ms);
         },
         wipe: async () => {
@@ -141,12 +194,18 @@ export class TenantHost {
 
   /** The tenant's API, with calls held back while an exclusive section runs. */
   api(tenant: string): TenantApi {
-    const slot = this.slot(tenant);
     const out: Record<string, unknown> = {};
     for (const m of ENGINE_METHODS) {
       out[m] = async (...args: unknown[]) => {
-        while (slot.gate) await slot.gate;
-        return (slot.engine as any)[m](...args);
+        const slot = await this.live(tenant);
+        slot.busy++;
+        try {
+          while (slot.gate) await slot.gate;
+          return await (slot.engine as any)[m](...args);
+        } finally {
+          slot.busy--;
+          slot.last = Date.now();
+        }
       };
     }
     return out as unknown as TenantApi;
@@ -234,6 +293,7 @@ export class TenantHost {
   /** Stop timers. Commits are already durable (journal) or local (data dir). */
   async shutdown() {
     if (this.idleTimer) clearInterval(this.idleTimer);
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
     for (const s of this.slots.values()) if (s.timer) clearTimeout(s.timer);
   }
 }

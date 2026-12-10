@@ -23,6 +23,7 @@
     "dev": "npm run build:wasm && cd example && wrangler dev",
     "deploy": "bash scripts/deploy-cloudflare.sh",
     "deploy:aws": "bash scripts/deploy-aws.sh",
+    "deploy:aws:fargate": "bash scripts/deploy-aws-fargate.sh",
     "build:client": "tsc -p tsconfig.client.json",
     "prepare": "npm run build:client"
   },

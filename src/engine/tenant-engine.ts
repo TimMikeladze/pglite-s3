@@ -383,6 +383,11 @@ export class TenantEngine {
     return this.host.createPg(this.fs!, extra);
   }
 
+  /** Shut Postgres down and make every commit durable. The next call boots it again. */
+  close() {
+    return this.host.exclusive(() => this.closePg());
+  }
+
   /** Shut Postgres down (it checkpoints); the next request boots it again. */
   private async closePg() {
     const pg = this.pg;

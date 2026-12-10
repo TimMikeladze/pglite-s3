@@ -69,20 +69,59 @@ Clients use the same API and client library as on Cloudflare (`createClient({ ur
 
 ## Without MicroVMs
 
+### One EC2 instance (`bun run deploy:aws`)
+
 ```bash
 bun run deploy:aws                                   # region from `aws configure`, else us-east-1
-AWS_REGION=eu-west-1 PGLITE_NAME=pglite-staging bun run deploy:aws
+PGLITE_DOMAIN=db.example.com bun run deploy:aws      # your own domain instead of the bare IP
 PGLITE_TOKEN=... bun run deploy:aws                  # set or rotate the token
-bun run deploy:aws --dry-run                         # build the image, print the request, create nothing
+AWS_REGION=eu-west-1 PGLITE_NAME=pglite-staging bun run deploy:aws
+bun run deploy:aws --dry-run                         # build the image, check the launch request, create nothing
 ```
 
-`scripts/deploy-aws.sh` runs the root `Dockerfile` as one Fargate task (x86_64, 1 vCPU / 2GB, override with
-`PGLITE_CPU` / `PGLITE_MEMORY`) through ECS Express Mode, which provisions the load balancer and HTTPS
-endpoint. Commits go to the journal in `s3://<name>-<account>-<region>` before they are acknowledged,
-so a replaced task loses nothing and recovers each tenant on its first request. It creates, if missing:
-the bucket, the SSM parameter `/<name>/token`, the roles `<name>-infra`, `<name>-execution` and
-`<name>-task` (S3 access to that bucket only), the ECR repository, the `default` cluster and, if the
-region has none, a default VPC. The service stays at exactly one task; tenants are single-writer.
+`scripts/deploy-aws.sh` builds the image for arm64, pushes it to ECR and runs it on a t4g.small
+(`PGLITE_INSTANCE_TYPE` to change) with Amazon Linux 2023, Docker and Caddy. The endpoint is
+`https://<elastic-ip>` with a Let's Encrypt IP certificate (6-day, renewed by Caddy), or
+`https://$PGLITE_DOMAIN` once its A record points at the printed IP. It creates, if missing: the bucket
+`<name>-<account>-<region>`, the SSM parameters `/<name>/token` and `/<name>/image`, the role and
+instance profile `<name>-ec2` (S3 on that bucket, those parameters, ECR read, SSM agent), the ECR
+repository, the security group `<name>` (80 and 443), an Elastic IP and, if the region has none, a
+default VPC. A re-run pushes the new image and runs `deploy/aws/ec2/up.sh` on the instance over SSM,
+which removes the old container before starting the new one.
+
+| Monthly, us-east-1 | |
+|---|---|
+| t4g.small, on-demand, `CpuCredits=standard` (no burst charges) | $12.26 |
+| Elastic IP | $3.65 |
+| 20GB gp3 root volume | $1.60 |
+| **Fixed** | **about $17.50** |
+| Journal: one S3 PUT per commit | $5 per million commits |
+| S3 storage (about 4× compressed) | $0.023/GB |
+
+`PGLITE_JOURNAL=off bun run deploy:aws` drops the per-commit PUT; commits are then durable on the EBS
+volume only, and snapshots still ship every few seconds.
+
+Limits:
+- One instance, no automatic replacement. If it dies, re-run the script: a new instance recovers each
+  tenant from the bucket on its first request.
+- The container gets 1.6GB of the 2GB, plus 2GB of swap. An open tenant takes about 80–100MB; tenants
+  idle for 60 s are closed (`PGLITE_TENANT_IDLE_MS`), so the limit is on tenants active at once, about 15.
+- Standard CPU credits: sustained load above 20% of the two vCPUs is throttled instead of billed.
+
+### One Fargate task (`bun run deploy:aws:fargate`)
+
+```bash
+bun run deploy:aws:fargate
+bun run deploy:aws:fargate --dry-run                 # build the image, print the request, create nothing
+```
+
+`scripts/deploy-aws-fargate.sh` runs the root `Dockerfile` as one Fargate task (x86_64, 1 vCPU / 2GB,
+override with `PGLITE_CPU` / `PGLITE_MEMORY`) through ECS Express Mode, which provisions the load
+balancer and HTTPS endpoint, and replaces the task if it dies. It creates, if missing: the bucket, the
+SSM parameter `/<name>/token`, the roles `<name>-infra`, `<name>-execution` and `<name>-task`, the ECR
+repository, the `default` cluster and, if the region has none, a default VPC. About $65–70/month fixed
+(task $36, load balancer $16–22, public IPv4 about $11), plus the same S3 costs. The service stays at
+exactly one task; tenants are single-writer.
 
 Without the script:
 
