@@ -75,6 +75,7 @@ Clients use the same API and client library as on Cloudflare (`createClient({ ur
 bun run deploy:aws                                   # region from `aws configure`, else us-east-1
 PGLITE_DOMAIN=db.example.com bun run deploy:aws      # your own domain instead of the bare IP
 PGLITE_TOKEN=... bun run deploy:aws                  # set or rotate the token
+PGLITE_SPOT=1 PGLITE_INSTANCE_TYPE=t4g.micro PGLITE_DISK_GB=8 bun run deploy:aws   # cheapest
 AWS_REGION=eu-west-1 PGLITE_NAME=pglite-staging bun run deploy:aws
 bun run deploy:aws --dry-run                         # build the image, check the launch request, create nothing
 ```
@@ -89,14 +90,22 @@ repository, the security group `<name>` (80 and 443), an Elastic IP and, if the 
 default VPC. A re-run pushes the new image and runs `deploy/aws/ec2/up.sh` on the instance over SSM,
 which removes the old container before starting the new one.
 
-| Monthly, us-east-1 | |
-|---|---|
-| t4g.small, on-demand, `CpuCredits=standard` (no burst charges) | $12.26 |
-| Elastic IP | $3.65 |
-| 20GB gp3 root volume | $1.60 |
-| **Fixed** | **about $17.50** |
-| Journal: one S3 PUT per commit | $5 per million commits |
-| S3 storage (about 4× compressed) | $0.023/GB |
+Fixed monthly cost, us-east-1, Elastic IP ($3.65) and disk ($0.08/GB-month) included. Spot prices were
+$0.0066–0.0096/h for t4g.small and $0.0029–0.0047/h for t4g.micro in Dec 2026; they move.
+
+| | Memory | On-demand | Spot (`PGLITE_SPOT=1`) | Active tenants at once |
+|---|---|---|---|---|
+| t4g.small, 20GB (default) | 2GB | $17.50 | $10–12 | about 15 |
+| t4g.micro, 20GB | 1GB | $11.40 | $7.50–9 | about 5 |
+| t4g.micro, 8GB (`PGLITE_DISK_GB=8`) | 1GB | $10.40 | $6.50–8 | about 5 |
+
+Usage on top: one S3 PUT per commit for the journal ($5 per million commits) and S3 storage
+($0.023/GB, data is about 4× compressed).
+
+Spot uses a persistent request that stops the instance on interruption. The disk and Elastic IP stay,
+EC2 starts the same instance when capacity returns, and Docker brings the containers back; requests
+fail until then. To delete a spot instance, cancel its spot request first, or EC2 launches a
+replacement.
 
 `PGLITE_JOURNAL=off bun run deploy:aws` drops the per-commit PUT; commits are then durable on the EBS
 volume only, and snapshots still ship every few seconds.
@@ -104,8 +113,9 @@ volume only, and snapshots still ship every few seconds.
 Limits:
 - One instance, no automatic replacement. If it dies, re-run the script: a new instance recovers each
   tenant from the bucket on its first request.
-- The container gets 1.6GB of the 2GB, plus 2GB of swap. An open tenant takes about 80–100MB; tenants
-  idle for 60 s are closed (`PGLITE_TENANT_IDLE_MS`), so the limit is on tenants active at once, about 15.
+- The container gets the instance's memory minus 400MB, plus 2GB of swap. An open tenant takes about
+  80–100MB; tenants idle for 60 s are closed (`PGLITE_TENANT_IDLE_MS`), so the limit is on tenants active
+  at once.
 - Standard CPU credits: sustained load above 20% of the two vCPUs is throttled instead of billed.
 
 ### One Fargate task (`bun run deploy:aws:fargate`)

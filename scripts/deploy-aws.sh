@@ -3,6 +3,7 @@
 # Safe to re-run: creates what is missing, then rolls out the new image over SSM.
 #   bun run deploy:aws
 #   PGLITE_DOMAIN=db.example.com bun run deploy:aws   # your own domain (A record -> the printed IP)
+#   PGLITE_SPOT=1 PGLITE_INSTANCE_TYPE=t4g.micro bun run deploy:aws   # cheapest: spot, 1GB
 #   bun run deploy:aws --dry-run                      # build the image, check the launch request, create nothing
 #
 # Without PGLITE_DOMAIN the endpoint is https://<elastic-ip> with a 6-day Let's Encrypt IP
@@ -37,8 +38,17 @@ launch_args=(
   --image-id "$ami" --instance-type "$type"
   --metadata-options "HttpTokens=required,HttpPutResponseHopLimit=2,HttpEndpoint=enabled"
   --credit-specification CpuCredits=standard
-  --block-device-mappings 'DeviceName=/dev/xvda,Ebs={VolumeSize=20,VolumeType=gp3,DeleteOnTermination=true}'
+  --block-device-mappings "DeviceName=/dev/xvda,Ebs={VolumeSize=${PGLITE_DISK_GB:-20},VolumeType=gp3,DeleteOnTermination=true}"
 )
+spot=${PGLITE_SPOT:-}
+if [[ $spot == 1 ]]; then
+  # Persistent request, stop on interruption: the disk and Elastic IP stay, and EC2 starts the
+  # same instance again when capacity returns. Docker restarts both containers on boot.
+  launch_args+=(--instance-market-options 'MarketType=spot,SpotOptions={SpotInstanceType=persistent,InstanceInterruptionBehavior=stop}')
+fi
+# Leave about 400MB for the OS, Docker and Caddy; the rest goes to the pglite container.
+mem_mib=$(aws ec2 describe-instance-types --instance-types "$type" --query 'InstanceTypes[0].MemoryInfo.SizeInMiB' --output text)
+container_mem=$(( mem_mib - 400 ))m
 
 if (( dry )); then
   log "dry run: launch request (nothing created)"
@@ -122,6 +132,7 @@ CADDY_TLS=$([[ -n $domain ]] && echo domain || echo ip)
 S3_BUCKET=$bucket
 S3_REGION=$region
 PGLITE_JOURNAL=$journal
+MEMORY=$container_mem
 ENV
 )
 up=$(base64 < deploy/aws/ec2/up.sh | tr -d '\n')
@@ -156,8 +167,16 @@ UD
   aws ec2 associate-address --allocation-id "$alloc" --instance-id "$instance" >/dev/null
 else
   log "redeploy to $instance"
-  [[ $(aws ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].State.Name' --output text) == running ]] ||
-    { aws ec2 start-instances --instance-ids "$instance" >/dev/null; aws ec2 wait instance-running --instance-ids "$instance"; }
+  state=$(aws ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].[State.Name,InstanceLifecycle]' --output text)
+  if [[ $state != running* ]]; then
+    if [[ $state == *spot* ]]; then
+      # An interrupted spot instance can't be started by hand; EC2 starts it when capacity returns.
+      echo "$instance is a stopped spot instance ($state); waiting for EC2 to start it"
+    else
+      aws ec2 start-instances --instance-ids "$instance" >/dev/null
+    fi
+    aws ec2 wait instance-running --instance-ids "$instance"
+  fi
   aws ec2 associate-address --allocation-id "$alloc" --instance-id "$instance" >/dev/null
   cmd=$(aws ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript \
     --parameters "$(bun -e 'console.log(JSON.stringify({ commands: [process.argv[1]] }))' "$install")" \

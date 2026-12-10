@@ -153,7 +153,7 @@ each flush, the changes are appended to `<prefix>/<tenant>/j/` in S3 before the 
 Setup, IAM and the MicroVM image: `deploy/aws/README.md`.
 
 For a single host without MicroVMs, `bun run deploy:aws` builds the root `Dockerfile` for ARM and runs it on
-one EC2 instance (t4g.small) with Caddy in front for HTTPS, about $18/month. `bun run deploy:aws:fargate` runs
+one EC2 instance (t4g.small) with Caddy in front for HTTPS, about $18/month, or $6.50–8 on a spot t4g.micro. `bun run deploy:aws:fargate` runs
 it as one Fargate task behind a load balancer instead, about $65–70/month. Both keep the journal in S3
 (`PGLITE_JOURNAL=objects`), create what they need on first run and roll out a new image when re-run. Details
 and prices: `deploy/aws/README.md`.
