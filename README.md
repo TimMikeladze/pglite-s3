@@ -152,6 +152,14 @@ each flush, the changes are appended to `<prefix>/<tenant>/j/` in S3 before the 
 
 Setup, IAM and the MicroVM image: `deploy/aws/README.md`.
 
+For a single host without MicroVMs, `bun run deploy:aws` builds the root `Dockerfile` and runs it as one
+Fargate task behind a load balancer (ECS Express Mode), with the journal in a general purpose bucket
+(`PGLITE_JOURNAL=objects`). It creates the bucket, the token (SSM `/pglite-s3/token`, printed once), the
+IAM roles, the ECR repository and the service, then prints `PGLITE_URL`. Re-running it rolls out a new
+image. `bun run deploy:aws --dry-run` builds the image and prints the service request without creating
+anything. The service is pinned to one task: two tasks would take each tenant over from each other on
+every request.
+
 | Var (host) | Default | |
 |---|---|---|
 | `PGLITE_JOURNAL` | — | `append` (S3 Express One Zone) or `objects` (any S3). Unset: local storage must be durable |

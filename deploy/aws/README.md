@@ -69,6 +69,23 @@ Clients use the same API and client library as on Cloudflare (`createClient({ ur
 
 ## Without MicroVMs
 
+```bash
+bun run deploy:aws                                   # region from `aws configure`, else us-east-1
+AWS_REGION=eu-west-1 PGLITE_NAME=pglite-staging bun run deploy:aws
+PGLITE_TOKEN=... bun run deploy:aws                  # set or rotate the token
+bun run deploy:aws --dry-run                         # build the image, print the request, create nothing
+```
+
+`scripts/deploy-aws.sh` runs the root `Dockerfile` as one Fargate task (x86_64, 1 vCPU / 2GB, override with
+`PGLITE_CPU` / `PGLITE_MEMORY`) through ECS Express Mode, which provisions the load balancer and HTTPS
+endpoint. Commits go to the journal in `s3://<name>-<account>-<region>` before they are acknowledged,
+so a replaced task loses nothing and recovers each tenant on its first request. It creates, if missing:
+the bucket, the SSM parameter `/<name>/token`, the roles `<name>-infra`, `<name>-execution` and
+`<name>-task` (S3 access to that bucket only), the ECR repository, the `default` cluster and, if the
+region has none, a default VPC. The service stays at exactly one task; tenants are single-writer.
+
+Without the script:
+
 `main.ts host` serves any number of tenants per process. On ECS/EC2 with EBS, set
 `PGLITE_DATA_DIR` (local SQLite files) and you can drop the journal entirely (`PGLITE_JOURNAL`
 unset), since EBS is durable; route tenants to hosts with your own sharding, or keep the journal
