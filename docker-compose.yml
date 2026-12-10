@@ -1,0 +1,50 @@
+# Host + RustFS (S3-compatible) for replication.
+#   PGLITE_TOKEN=dev-token docker compose up --build
+# API on :${PORT:-8080}, RustFS console on :${RUSTFS_CONSOLE_PORT:-9001} (rustfsadmin / rustfsadmin).
+services:
+  rustfs:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "${RUSTFS_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - rustfs-data:/data
+
+  # RustFS starts with no buckets; the host does not create one.
+  create-bucket:
+    image: amazon/aws-cli:latest
+    depends_on: [rustfs]
+    environment:
+      AWS_ACCESS_KEY_ID: rustfsadmin
+      AWS_SECRET_ACCESS_KEY: rustfsadmin
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until aws --endpoint-url http://rustfs:9000 s3api list-buckets >/dev/null 2>&1; do sleep 1; done
+        aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket pglite-s3 2>/dev/null \
+          || aws --endpoint-url http://rustfs:9000 s3api create-bucket --bucket pglite-s3
+
+  pglite:
+    build: .
+    depends_on:
+      create-bucket:
+        condition: service_completed_successfully
+    environment:
+      PGLITE_TOKEN: ${PGLITE_TOKEN:-dev-token}
+      S3_ENDPOINT: http://rustfs:9000
+      S3_BUCKET: pglite-s3
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY_ID: rustfsadmin
+      S3_SECRET_ACCESS_KEY: rustfsadmin
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      - pglite-data:/data
+
+volumes:
+  rustfs-data:
+  pglite-data:

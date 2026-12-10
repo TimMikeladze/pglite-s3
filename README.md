@@ -77,6 +77,24 @@ PORT=8080 PGLITE_TOKEN=dev-token PGLITE_DATA_DIR=./.data bun src/node/main.ts ho
 Without `PGLITE_DATA_DIR` tenants live in memory and are gone on exit. Add the `S3_*` vars to
 replicate to a bucket ([RustFS](https://github.com/rustfs/rustfs) works locally).
 
+Or in Docker. `docker-compose.yml` runs the Bun host with [RustFS](https://github.com/rustfs/rustfs) as
+the bucket, so you get replication and restore locally:
+
+```bash
+docker compose up --build             # API on :8080, RustFS console on :9001 (rustfsadmin / rustfsadmin)
+PORT=8793 docker compose up --build   # if 8080 is taken
+```
+
+`PGLITE_TOKEN` defaults to `dev-token`. Tenants are kept in the `pglite-data` volume and shipped to the
+`pglite-s3` bucket; delete the volume and the next request restores them from RustFS.
+
+Just the host, no bucket:
+
+```bash
+docker build -t pglite-s3 .
+docker run -p 8080:8080 -e PGLITE_TOKEN=dev-token -v pglite-data:/data pglite-s3
+```
+
 Then:
 
 ```bash

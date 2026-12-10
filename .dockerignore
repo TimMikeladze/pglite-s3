@@ -1,0 +1,12 @@
+node_modules
+dist
+.wrangler
+example/.wrangler
+example/.dev.vars
+src/wasm/generated
+.data
+bench
+exp
+test
+*.log
+.git
