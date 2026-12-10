@@ -30,7 +30,7 @@ docker network inspect pglite >/dev/null 2>&1 || docker network create pglite >/
 # One writer per tenant: the old container is gone before the new one starts.
 docker rm -f pglite >/dev/null 2>&1 || true
 env_args=(-e PGLITE_TOKEN="$PGLITE_TOKEN" -e PGLITE_DATA_DIR=/data)
-for v in PGLITE_JOURNAL S3_BUCKET S3_REGION S3_ENDPOINT S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY PGLITE_TENANT_IDLE_MS PGLITE_EXTENSIONS; do
+for v in PGLITE_JOURNAL S3_BUCKET S3_REGION S3_ENDPOINT S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY PGLITE_TENANT_IDLE_MS PGLITE_EXTENSIONS PGLITE_REPLICATION_DELAY_MS; do
   [[ -n ${!v:-} ]] && env_args+=(-e "$v=${!v}")
 done
 docker run -d --name pglite --network pglite --restart unless-stopped --memory "$MEMORY" \
@@ -48,6 +48,8 @@ cat > "$DATA/Caddyfile" <<CADDY
 
 $HOST {
   $tls
+  # JSON rows compress about 4x: less egress for clients outside AWS.
+  encode zstd gzip
   reverse_proxy pglite:8080
 }
 CADDY

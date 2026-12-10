@@ -100,7 +100,11 @@ $0.0066–0.0096/h for t4g.small and $0.0029–0.0047/h for t4g.micro in Dec 202
 | t4g.micro, 8GB (`PGLITE_DISK_GB=8`) | 1GB | $10.40 | $6.50–8 | about 5 |
 
 Usage on top: one S3 PUT per commit for the journal ($5 per million commits) and S3 storage
-($0.023/GB, data is about 4× compressed).
+($0.023/GB, data is about 4× compressed). With the journal on, snapshots ship every 5 minutes instead
+of every 2 seconds (`PGLITE_REPLICATION_DELAY_MS`, 3–4 PUTs each): the journal already holds every
+commit, so snapshots only bound how much a new instance replays. A tenant with unshipped changes stays
+open until its snapshot ships. Caddy compresses responses (`encode zstd gzip`), which cuts egress for
+clients outside AWS by 2–4×.
 
 Spot uses a persistent request that stops the instance on interruption. The disk and Elastic IP stay,
 EC2 starts the same instance when capacity returns, and Docker brings the containers back; requests

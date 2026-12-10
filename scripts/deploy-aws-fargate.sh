@@ -51,6 +51,7 @@ request() {
     "containerPort": 8080,
     "environment": [
       { "name": "PGLITE_JOURNAL", "value": "objects" },
+      { "name": "PGLITE_REPLICATION_DELAY_MS", "value": "${PGLITE_REPLICATION_DELAY_MS:-300000}" },
       { "name": "S3_BUCKET", "value": "$bucket" },
       { "name": "S3_REGION", "value": "$region" },
       { "name": "PGLITE_DATA_DIR", "value": "/data" }

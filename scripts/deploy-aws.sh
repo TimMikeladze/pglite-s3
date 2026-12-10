@@ -27,6 +27,9 @@ type=${PGLITE_INSTANCE_TYPE:-t4g.small}
 journal=${PGLITE_JOURNAL:-objects}
 [[ $journal == off ]] && journal=""
 domain=${PGLITE_DOMAIN:-}
+# With the journal, snapshots only bound recovery time: ship every 5 minutes, not every 2 seconds
+# (3-4 PUTs each). Without it, snapshots are the off-box copy: keep the default.
+ship_ms=${PGLITE_REPLICATION_DELAY_MS:-$([[ -n $journal ]] && echo 300000 || echo 2000)}
 
 log() { printf '\n== %s\n' "$*"; }
 
@@ -132,6 +135,7 @@ CADDY_TLS=$([[ -n $domain ]] && echo domain || echo ip)
 S3_BUCKET=$bucket
 S3_REGION=$region
 PGLITE_JOURNAL=$journal
+PGLITE_REPLICATION_DELAY_MS=$ship_ms
 MEMORY=$container_mem
 ENV
 )
