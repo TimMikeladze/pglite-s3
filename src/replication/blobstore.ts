@@ -7,6 +7,8 @@ import { AwsClient } from "aws4fetch";
  */
 export interface BlobStore {
   get(key: string): Promise<{ body: Uint8Array; etag: string } | null>;
+  /** Bytes [offset, offset + length) of an object, or null if it does not exist. */
+  getRange(key: string, offset: number, length: number): Promise<Uint8Array | null>;
   /** Returns the new etag, or null when the precondition failed. */
   put(key: string, body: Uint8Array, cond?: { ifMatch?: string; ifNoneMatch?: "*" }): Promise<string | null>;
   delete(keys: string[]): Promise<void>;
@@ -56,6 +58,16 @@ export class S3Store implements BlobStore {
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`S3 GET ${key}: ${res.status} ${await res.text()}`);
     return { body: new Uint8Array(await res.arrayBuffer()), etag: res.headers.get("etag") ?? "" };
+  }
+
+  async getRange(key: string, offset: number, length: number) {
+    if (length === 0) return new Uint8Array(0);
+    const res = await this.aws.fetch(this.url(key), { headers: { range: `bytes=${offset}-${offset + length - 1}` } });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`S3 GET range ${key}: ${res.status} ${await res.text()}`);
+    const body = new Uint8Array(await res.arrayBuffer());
+    // A server that ignores Range returns the whole object (200): slice it ourselves.
+    return res.status === 206 ? body : body.subarray(offset, offset + length);
   }
 
   async put(key: string, body: Uint8Array, cond?: { ifMatch?: string; ifNoneMatch?: "*" }) {
@@ -114,7 +126,7 @@ const decodeXml = (s: string) =>
 
 /** Minimal shape of an R2Bucket binding (avoids a hard dependency on workers-types). */
 export interface R2BucketLike {
-  get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; etag: string; httpEtag: string } | null>;
+  get(key: string, options?: any): Promise<{ arrayBuffer(): Promise<ArrayBuffer>; etag: string; httpEtag: string } | null>;
   put(key: string, value: ArrayBuffer | Uint8Array, options?: any): Promise<{ etag: string; httpEtag: string } | null>;
   delete(keys: string | string[]): Promise<void>;
   list(options?: { prefix?: string; cursor?: string; limit?: number }): Promise<{
@@ -131,6 +143,13 @@ export class R2Store implements BlobStore {
     const obj = await this.bucket.get(key);
     if (!obj) return null;
     return { body: new Uint8Array(await obj.arrayBuffer()), etag: obj.etag };
+  }
+
+  async getRange(key: string, offset: number, length: number) {
+    if (length === 0) return new Uint8Array(0);
+    const obj = await this.bucket.get(key, { range: { offset, length } });
+    if (!obj) return null;
+    return new Uint8Array(await obj.arrayBuffer());
   }
 
   async put(key: string, body: Uint8Array, cond?: { ifMatch?: string; ifNoneMatch?: "*" }) {
@@ -162,7 +181,7 @@ export class R2Store implements BlobStore {
 export class MemoryStore implements BlobStore {
   objects = new Map<string, { body: Uint8Array; etag: string; lastModified: number }>();
   private n = 0;
-  ops = { get: 0, put: 0, delete: 0, list: 0 };
+  ops = { get: 0, put: 0, delete: 0, list: 0, range: 0 };
   /** Inject failures: called before every operation. */
   hook?: (op: "get" | "put" | "delete" | "list", key: string) => void;
 
@@ -171,6 +190,13 @@ export class MemoryStore implements BlobStore {
     this.hook?.("get", key);
     const o = this.objects.get(key);
     return o ? { body: o.body.slice(), etag: o.etag } : null;
+  }
+
+  async getRange(key: string, offset: number, length: number) {
+    this.ops.range++;
+    this.hook?.("get", key);
+    const o = this.objects.get(key);
+    return o ? o.body.slice(offset, offset + length) : null;
   }
 
   async put(key: string, body: Uint8Array, cond?: { ifMatch?: string; ifNoneMatch?: "*" }) {

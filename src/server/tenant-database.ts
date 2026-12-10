@@ -7,6 +7,7 @@ import { bundledExtensions } from "../wasm/extensions";
 import { DOStorageFS } from "../fs/do-storage-fs";
 import { createZstdCodec, type ChunkCodec } from "../fs/codec";
 import { fromDurableObjectStorage } from "../fs/storage";
+import { Fetcher } from "../tiering/fetcher";
 import { Replicator, FencedError, ForkError, forkDatabase, livePins, readHistory, type Head } from "../replication/replicator";
 import { R2Store, S3Store, type BlobStore, type R2BucketLike } from "../replication/blobstore";
 import { DEFAULT_POSTGRESQL_CONF, INITIAL_MEMORY } from "../config";
@@ -46,6 +47,27 @@ export interface PgliteEnv {
    * alarm handler runs, so this bounds query stalls during large ships. Default 300ms.
    */
   PGLITE_REPLICATION_SLICE_MS?: string;
+  /**
+   * Tiering: "on", "off", or unset (on when PGLITE_COMPRESSION is zstd, the default). When on,
+   * object storage holds every chunk and this object's storage only the working set: cold chunks
+   * are evicted past PGLITE_LOCAL_MAX_MB and fetched back on first read. Restores and forks
+   * become lazy.
+   */
+  PGLITE_TIERING?: string;
+  /** Local storage high watermark in MB. Eviction brings it down to 75%. Default 8192. */
+  PGLITE_LOCAL_MAX_MB?: string;
+  /** Restore lazily (indexes only, data on first read): "on" (default) or "off". */
+  PGLITE_LAZY_RESTORE?: string;
+  /** After a lazy restore, keep pulling data in the background while idle: "on" or "off" (default). */
+  PGLITE_PREFETCH?: string;
+}
+
+const MB = 2 ** 20;
+/** Multi-statement SQL that controls transactions cannot be re-run blindly after a fault. */
+const TX_CONTROL = /\b(begin|commit|end|rollback|abort|savepoint|release|prepare\s+transaction|start\s+transaction)\b/i;
+
+class RetryableError extends Error {
+  retryable = true;
 }
 
 const TENANT_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
@@ -74,6 +96,7 @@ const errorOf = (e: any) => ({
   hint: e?.hint as string | undefined,
   position: e?.position as string | undefined,
   fenced: e instanceof FencedError || e?.name === "FencedError" || undefined,
+  retryable: e instanceof RetryableError || undefined,
   conflict: ((e instanceof ForkError || e?.name === "ForkError") && e.status !== 400) || undefined,
   invalid: ((e instanceof ForkError || e?.name === "ForkError") && e.status === 400) || undefined,
 });
@@ -97,6 +120,21 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
   private alarmSet = false;
   private bootMs = 0;
   private fencedReason: string | null = null;
+  private tier: Fetcher | null = null;
+  /** Postgres operations in flight: eviction waits until none are. */
+  private active = 0;
+  private lastSizeCheck = 0;
+  private evictions = 0;
+  private evictedBytes = 0;
+
+  private get tiering(): boolean | undefined {
+    const t = this.env.PGLITE_TIERING;
+    return t === "on" ? true : t === "off" ? false : undefined;
+  }
+
+  private get localMaxBytes() {
+    return Number(this.env.PGLITE_LOCAL_MAX_MB ?? 8192) * MB;
+  }
 
   // ------------------------------------------------------------------ lifecycle
 
@@ -123,14 +161,14 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
         this.rep = new Replicator(fs, store, {
           prefix,
           packBytes: 2 * 2 ** 20,
+          tiering: this.tiering,
           log: (m, x) => console.log(`[pglite-s3 ${tenant}] ${m}`, x ?? ""),
         });
+        this.tier = new Fetcher(fs, store);
         // An empty object must know whether the bucket holds this tenant; if the bucket is
         // unreachable we fail rather than create a fresh database that would diverge.
         if (fs.isEmpty() && (await this.rep.remoteExists())) {
-          await this.rep.restore();
-          fs.putMeta("tenant", tenant);
-          fs.putMeta("pg_ready", 1);
+          await this.restoreFromRemote(fs, tenant);
         }
         try {
           await this.rep.open();
@@ -155,34 +193,108 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
     return this.storageReady;
   }
 
+  /**
+   * Restore into this (empty) object. Lazy when every cut in HEAD is indexed: only chunk locations
+   * and the file table come down, plus the small non-relation files Postgres needs to boot.
+   */
+  private async restoreFromRemote(fs: DOStorageFS, tenant: string) {
+    // Lazy only applies to indexed chains (written with tiering on); others restore eagerly.
+    const lazy = this.tiering !== false && (this.env.PGLITE_LAZY_RESTORE ?? "on") !== "off";
+    await this.rep!.restore({ lazy });
+    if (lazy && this.tier) await this.tier.fetchAll({ filter: (f) => !f.evictable });
+    fs.putMeta("tenant", tenant);
+    fs.putMeta("pg_ready", 1);
+  }
+
   private ensurePg(tenant: string): Promise<PGlite> {
     this.pgReady ??= (async () => {
       await this.ensureStorage(tenant);
-      return this.ctx.blockConcurrencyWhile(async () => {
-        installWasmShim(wasm.PRECOMPILED);
-        const t0 = Date.now();
-        const names = (this.env.PGLITE_EXTENSIONS ?? manifest.extensions.join(","))
-          .split(",").map((s) => s.trim()).filter(Boolean);
-        const extra = (this.env.PGLITE_POSTGRESQL_CONF ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-        const pg = await PGlite.create({
-          fs: this.fs!,
-          pgliteWasmModule: wasm.pgliteWasm,
-          initdbWasmModule: wasm.initdbWasm,
-          fsBundle: new Blob([wasm.pgliteData]),
-          initialMemory: INITIAL_MEMORY,
-          postgresqlconf: [...DEFAULT_POSTGRESQL_CONF, ...extra],
-          extensions: bundledExtensions(names, wasm.EXTENSION_BUNDLES),
-        });
-        this.bootMs = Date.now() - t0;
-        if (!this.fs!.getMeta("pg_ready")) this.fs!.putMeta("pg_ready", 1);
-        this.pg = pg;
-        return pg;
-      });
+      const t0 = Date.now();
+      // Booting can read relation data that is only in object storage (crash recovery after a
+      // lazy restore replays WAL into data pages): fetch what it faulted on and boot again.
+      for (let attempt = 0; ; attempt++) {
+        this.fs!.takeMisses();
+        try {
+          // blockConcurrencyWhile resets the whole object if its callback throws: hand the
+          // error out as a value and throw it here, where the retry can handle it.
+          const r = await this.ctx.blockConcurrencyWhile(() =>
+            this.bootPg().then((pg) => ({ pg, error: null }), (error) => ({ pg: null, error })),
+          );
+          if (r.error) throw r.error;
+          const pg = r.pg!;
+          this.bootMs = Date.now() - t0;
+          if (!this.fs!.getMeta("pg_ready")) this.fs!.putMeta("pg_ready", 1);
+          this.pg = pg;
+          return pg;
+        } catch (e: any) {
+          // Drop our reference to the failed instance so its memory can be reclaimed before the
+          // next attempt (a Durable Object has 128MB in all).
+          this.fs!.releaseInstance();
+          const misses = this.fs!.takeMisses();
+          if (!misses.length || !this.tier || attempt >= 30) {
+            console.error(`[pglite-s3 ${tenant}] boot failed`, String(e?.message ?? e), String(e?.cause?.message ?? e?.cause ?? ""));
+            throw e;
+          }
+          // Replay stops at the first unreadable page, so each round finds one fault. Relations
+          // touched by recent WAL are the hot ones: fetch them whole (bounded).
+          for (const m of misses) await this.tier.fetchFile(m.fid, 1024);
+        }
+      }
     })().catch((e) => {
       this.pgReady = undefined;
       throw e;
     });
     return this.pgReady;
+  }
+
+  private async bootPg(): Promise<PGlite> {
+    installWasmShim(wasm.PRECOMPILED);
+    const names = (this.env.PGLITE_EXTENSIONS ?? manifest.extensions.join(","))
+      .split(",").map((s) => s.trim()).filter(Boolean);
+    const extra = (this.env.PGLITE_POSTGRESQL_CONF ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+    return PGlite.create({
+      fs: this.fs!,
+      pgliteWasmModule: wasm.pgliteWasm,
+      initdbWasmModule: wasm.initdbWasm,
+      fsBundle: new Blob([wasm.pgliteData]),
+      initialMemory: INITIAL_MEMORY,
+      postgresqlconf: [...DEFAULT_POSTGRESQL_CONF, ...extra],
+      extensions: bundledExtensions(names, wasm.EXTENSION_BUNDLES),
+    });
+  }
+
+  /** Shut Postgres down (it checkpoints); the next request boots it again. */
+  private async closePg() {
+    const pg = this.pg;
+    this.pg = undefined;
+    this.pgReady = undefined;
+    if (pg) await pg.close().catch((e) => console.warn("[pglite-s3] close failed", String(e)));
+    this.fs?.releaseInstance();
+  }
+
+  /**
+   * Run a Postgres operation; when it faulted on chunks that live only in object storage, fetch
+   * them and run it again. Each retry fetches more (readahead widens on sequential access), so a
+   * cold scan converges in a few rounds.
+   */
+  private async withFaults<T>(tenant: string, fn: (pg: PGlite) => Promise<T>, o: { replay?: boolean } = {}): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      const pg = await this.writable(tenant);
+      this.fs!.takeMisses();
+      this.active++;
+      try {
+        return await fn(pg);
+      } catch (e) {
+        const misses = this.fs?.takeMisses() ?? [];
+        if (!misses.length || !this.tier || attempt >= 200) throw e;
+        await this.tier.fetchMisses(misses);
+        if (o.replay === false) {
+          throw new RetryableError(`${String((e as any)?.message ?? e)} (cold data was fetched from object storage; send the request again)`);
+        }
+      } finally {
+        this.active--;
+      }
+    }
   }
 
   private async writable(tenant: string) {
@@ -214,7 +326,10 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
     if (!this.rep || this.rep.fenced) return;
     try {
       // Short slices: requests queued behind this alarm run between slices.
-      const r = await this.rep.step({ budgetMs: Number(this.env.PGLITE_REPLICATION_SLICE_MS ?? 300) });
+      const slice = Number(this.env.PGLITE_REPLICATION_SLICE_MS ?? 300);
+      const r = await this.rep.step({ budgetMs: slice });
+      if (!this.fs!.openCut) await this.maybeEvict();
+      if (!r.more && !this.rep.pending && (this.env.PGLITE_PREFETCH ?? "off") === "on") await this.prefetch(slice);
       if (r.more || this.rep.pending) this.scheduleReplication(r.more ? 0 : undefined);
     } catch (e) {
       if (e instanceof FencedError) {
@@ -225,6 +340,60 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
       console.error(`[pglite-s3 ${tenant}] replication failed, retrying`, String(e));
       this.scheduleReplication(5_000);
     }
+  }
+
+  /** Past the high watermark, drop cold committed chunks down to 75% of it. */
+  private async maybeEvict(force?: number) {
+    const fs = this.fs;
+    if (!fs || !this.rep || fs.openCut || (!fs.tiered && force === undefined)) return { freed: 0, chunks: 0 };
+    if (force === undefined) {
+      if (Date.now() - this.lastSizeCheck < 30_000) return { freed: 0, chunks: 0 };
+      this.lastSizeCheck = Date.now();
+      const local = fs.storedBytes();
+      if (local <= this.localMaxBytes) return { freed: 0, chunks: 0 };
+      force = local - this.localMaxBytes * 0.75;
+    }
+    if (this.active > 0) {
+      this.lastSizeCheck = 0; // busy: try again on the next alarm
+      return { freed: 0, chunks: 0 };
+    }
+    const bytes = force;
+    const rep = this.rep;
+    const r = await this.ctx.blockConcurrencyWhile(async () => {
+      try {
+        return await this.closeAndEvict(fs, rep, bytes);
+      } catch (e) {
+        // Never throw out of blockConcurrencyWhile (that resets the object): eviction is optional.
+        console.error("[pglite-s3] eviction failed", String(e));
+        return { freed: 0, chunks: 0 };
+      }
+    });
+    this.evictions++;
+    this.evictedBytes += r.freed;
+    console.log(`[pglite-s3] evicted ${r.chunks} chunks (${(r.freed / MB).toFixed(1)}MB)`);
+    return r;
+  }
+
+  private async closeAndEvict(fs: DOStorageFS, rep: Replicator, bytes: number) {
+    {
+      // Postgres's shared buffers may hold pages of chunks we drop and write them back later
+      // without reading first; close it so every later access goes through a read (and faults).
+      await this.closePg();
+      // Closing checkpoints, which writes pages; only committed chunks can go, so ship those first.
+      const t0 = Date.now();
+      while ((rep.pending || fs.openCut) && Date.now() - t0 < 15_000) await rep.step({ budgetMs: 5_000 });
+      if (fs.openCut) return { freed: 0, chunks: 0 };
+      return fs.evict(bytes);
+    }
+  }
+
+  /** Pull remote data back while idle and under the watermark (after a lazy restore or fork). */
+  private async prefetch(budgetMs: number) {
+    const fs = this.fs;
+    if (!fs?.tiered || !this.tier || fs.openCut) return;
+    if (fs.storedBytes() > this.localMaxBytes / 2) return;
+    const r = await this.tier.fetchAll({ budgetMs, maxBytes: 32 * MB });
+    if (r.more) this.scheduleReplication(1000);
   }
 
   // ------------------------------------------------------------------ RPC API
@@ -238,30 +407,44 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
   }
 
   query(tenant: string, sql: string, params: unknown[] = [], opts: { rowMode?: RowMode } = {}) {
-    return this.run(async () => {
-      const pg = await this.writable(tenant);
-      return toResult(await pg.query(sql, params, { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS }));
-    });
+    return this.run(() =>
+      this.withFaults(tenant, async (pg) => toResult(await pg.query(sql, params, { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS }))),
+    );
   }
 
   exec(tenant: string, sql: string) {
-    return this.run(async () => {
-      const pg = await this.writable(tenant);
-      return (await pg.exec(sql, { parsers: DRIVER_PARSERS })).map(toResult);
-    });
+    // A multi-statement string runs as one implicit transaction unless it has its own
+    // transaction control; only then is replaying it after a fault unsafe.
+    const replay = !TX_CONTROL.test(sql);
+    return this.run(() =>
+      this.withFaults(
+        tenant,
+        async (pg) => {
+          try {
+            return (await pg.exec(sql, { parsers: DRIVER_PARSERS })).map(toResult);
+          } catch (e) {
+            // An error inside an explicit BEGIN leaves the session in an aborted transaction.
+            if (!replay) await pg.exec("ROLLBACK").catch(() => {});
+            throw e;
+          }
+        },
+        { replay },
+      ),
+    );
   }
 
   transaction(tenant: string, statements: Statement[], opts: { rowMode?: RowMode } = {}) {
-    return this.run(async () => {
-      const pg = await this.writable(tenant);
-      return pg.transaction(async (tx) => {
-        const out: QueryResult[] = [];
-        for (const s of statements) {
-          out.push(toResult(await tx.query(s.sql, s.params ?? [], { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS })));
-        }
-        return out;
-      });
-    });
+    return this.run(() =>
+      this.withFaults(tenant, (pg) =>
+        pg.transaction(async (tx) => {
+          const out: QueryResult[] = [];
+          for (const s of statements) {
+            out.push(toResult(await tx.query(s.sql, s.params ?? [], { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS })));
+          }
+          return out;
+        }),
+      ),
+    );
   }
 
   status(tenant: string) {
@@ -270,6 +453,7 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
       const pg = this.pg;
       let dbSize: number | null = null;
       if (pg) dbSize = Number((await pg.query<{ s: string }>(`select pg_database_size(current_database())::text s`)).rows[0].s);
+      const fetch = this.tier?.stats;
       return {
         tenant,
         booted: !!pg,
@@ -280,19 +464,51 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
         fs: this.fs!.stats,
         fenced: this.fencedReason ?? this.rep?.fenced ?? null,
         replication: this.rep ? this.rep.status() : null,
+        tiering: this.rep && fetch
+          ? {
+              localMaxBytes: this.localMaxBytes,
+              remoteChunks: this.fs!.remoteChunkCount(),
+              fetch: { ...fetch },
+              evictions: this.evictions,
+              evictedBytes: this.evictedBytes,
+            }
+          : null,
       };
     });
   }
 
-  /** Force replication now (optionally a full base snapshot); waits until committed. */
-  replicate(tenant: string, opts: { base?: boolean } = {}) {
+  /**
+   * Force replication now; waits until committed. `base` takes a new base snapshot; `detach` also
+   * copies any data still owned by the database this one was forked from, so it owns everything.
+   */
+  replicate(tenant: string, opts: { base?: boolean; detach?: boolean } = {}) {
     return this.run(async () => {
       await this.ensureStorage(tenant);
       if (!this.rep) throw new Error("replication is not configured (set BUCKET or S3_* bindings)");
       this.pg && (await this.pg.syncToFs());
-      let r = await this.rep.step({ budgetMs: 25_000, forceBase: opts.base });
+      // A cut already in flight finishes first; the requested base comes after it.
+      while (this.rep.status().shipping) await this.rep.step({ budgetMs: 25_000 });
+      let r = await this.rep.step({ budgetMs: 25_000, forceBase: opts.base, detach: opts.detach });
       while (r.more && this.rep.status().shipping) r = await this.rep.step({ budgetMs: 25_000 });
       return this.rep.status();
+    });
+  }
+
+  /**
+   * Evict cold data now (admin/testing): commits pending changes, then drops up to `bytes`
+   * (default: everything eligible) of committed chunks from local storage.
+   */
+  evict(tenant: string, opts: { bytes?: number } = {}) {
+    return this.run(async () => {
+      await this.ensureStorage(tenant);
+      if (!this.rep) throw new Error("tiering needs replication (set BUCKET or S3_* bindings)");
+      this.pg && (await this.pg.syncToFs());
+      for (let i = 0; this.rep.pending || this.rep.status().shipping; i++) {
+        if (i > 10_000) throw new Error("replication did not catch up; try again");
+        await this.rep.step({ budgetMs: 25_000 });
+      }
+      while (this.active > 0) await new Promise((r) => setTimeout(r, 10));
+      return this.maybeEvict(opts.bytes ?? Number.MAX_SAFE_INTEGER);
     });
   }
 
@@ -323,6 +539,9 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
         await this.ensureStorage(tenant);
         const rep = this.rep!;
         if (this.fencedReason ?? rep.fenced) throw new FencedError(`database is fenced: ${this.fencedReason ?? rep.fenced}`);
+        // A checkpoint first: the fork then starts with (almost) no crash recovery to run, which
+        // matters because the fork boots lazily and recovery would fault on cold pages.
+        if (this.pg) await this.withFaults(tenant, (pg) => pg.exec("CHECKPOINT"));
         await this.pg?.syncToFs();
         // Wait for every write acknowledged before this call, not for writes that keep arriving.
         const target = this.fs!.lastChangeVersion;
@@ -377,7 +596,7 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
         const refuse = (forks: string[]) =>
           new ForkError(
             `refusing to destroy: forks still read this database's data (${forks.join(", ")}). ` +
-              `Destroy them, or detach each (client.detach() / POST /replicate { "base": true }).`,
+              `Destroy them, or detach each (client.detach() / POST /replicate { "detach": true }).`,
           );
         const forks = (await livePins(store, base)).map((p) => p.child.split("/").pop()!);
         if (forks.length) throw refuse(forks);
@@ -419,13 +638,9 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
     return this.run(async () => {
       await this.ensureStorage(tenant);
       if (!this.rep) throw new Error("replication is not configured");
-      await this.pg?.close().catch(() => {});
-      this.pg = undefined;
-      this.pgReady = undefined;
-      const ok = await this.rep.restore();
-      if (!ok) throw new Error("nothing to restore: no HEAD in object storage");
-      this.fs!.putMeta("tenant", tenant);
-      this.fs!.putMeta("pg_ready", 1);
+      await this.closePg();
+      if (!(await this.rep.remoteExists())) throw new Error("nothing to restore: no HEAD in object storage");
+      await this.restoreFromRemote(this.fs!, tenant);
       this.fencedReason = null;
       await this.rep.open();
       return this.rep.status();

@@ -47,3 +47,37 @@ test.skipIf(!up)("replicate to S3 and restore", async () => {
   const q = `select count(*)::int c, md5(string_agg(v, ',' order by id)) s from t`;
   expect((await pg2.query(q)).rows).toEqual((await pg.query(q)).rows);
 }, 300_000);
+
+test.skipIf(!up)("S3: range reads, then evict and fault back in from S3", async () => {
+  const bucket = `t${Date.now()}`;
+  const aws = new AwsClient({ ...creds, service: "s3" });
+  await aws.fetch(`${endpoint}/${bucket}`, { method: "PUT" });
+  const store = new S3Store({ endpoint, bucket, ...creds });
+  await store.put("r", new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+  expect([...(await store.getRange("r", 3, 4))!]).toEqual([3, 4, 5, 6]);
+  expect(await store.getRange("missing", 0, 4)).toBeNull();
+
+  const { Fetcher } = await import("../src/tiering/fetcher");
+  const { createZstdCodec } = await import("../src/fs/codec");
+  const fs = new DOStorageFS(sqliteStorage(), { codec: await createZstdCodec(1) });
+  let pg = await PGlite.create({ fs, postgresqlconf: PG_CONF });
+  const rep = new Replicator(fs, store, { prefix: "tenants/cold", packBytes: 1 << 20 });
+  await pg.exec(`create table t(id int primary key, v text); insert into t select g, md5(g::text) from generate_series(1, 50000) g;`);
+  const want = (await pg.query(`select md5(string_agg(v, ',' order by id)) s from t`)).rows[0];
+  await pg.close();
+  for (let i = 0; i < 100 && (await rep.step()).more; i++);
+  expect(fs.evict(Number.MAX_SAFE_INTEGER).chunks).toBeGreaterThan(5);
+  const f = new Fetcher(fs, store);
+  const retry = async <T>(fn: () => Promise<T>): Promise<T> => {
+    for (let i = 0; ; i++) {
+      try { return await fn(); } catch (e) {
+        const m = fs.takeMisses();
+        if (!m.length || i > 100) throw e;
+        await f.fetchMisses(m);
+      }
+    }
+  };
+  pg = await retry(() => PGlite.create({ fs, postgresqlconf: PG_CONF }));
+  expect(await retry(async () => (await pg.query(`select md5(string_agg(v, ',' order by id)) s from t`)).rows[0])).toEqual(want);
+  expect(f.stats.requests).toBeGreaterThan(0);
+}, 300_000);

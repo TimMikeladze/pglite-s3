@@ -118,7 +118,7 @@ test.skipIf(!up)("fork over HTTP: isolation, point-in-time, destroy guards, deta
   await expect(main.destroy()).rejects.toMatchObject({ status: 409 });
   // destroying one fork releases its pin; detaching the other releases its pin
   await old.destroy();
-  await dev.replicate({ base: true });
+  await dev.detach();
   expect((await main.history()).forks).toEqual([]);
   await main.destroy();
   // the detached fork is fully independent
@@ -139,3 +139,44 @@ test.skipIf(!up)("tenant tokens are limited to one tenant and to data routes", a
   expect((await scoped.tenant(id).history()).forks).toEqual([]);
   await client.tenant(id).destroy();
 }, 120_000);
+
+test.skipIf(!up)("tiering in workerd: evict to R2, fault back in, lazy fork and detach", async () => {
+  const id = `tier-${Date.now()}`;
+  const t = client.tenant(id);
+  await t.exec(`create table t(id int primary key, v text);
+    insert into t select g, md5(g::text) || repeat(md5((g*3)::text), 5) from generate_series(1, 60000) g;
+    create index on t(v);`);
+  const sum = `select count(*)::int c, md5(string_agg(id::text || v, ',' order by id)) s from t`;
+  const want = (await t.query(sum)).rows[0];
+  const ev = await t.evict();
+  expect(ev.chunks).toBeGreaterThan(50);
+  let st = await t.status();
+  expect(st.booted).toBe(false); // eviction shut Postgres down
+  expect(st.tiering!.remoteChunks).toBeGreaterThan(50);
+  // Point lookup: faults in a little. Full scan: converges, same answer.
+  expect((await t.query(`select id from t where id = 4242`)).rows[0]).toEqual({ id: 4242 });
+  st = await t.status();
+  expect(st.tiering!.remoteChunks).toBeGreaterThan(20);
+  expect((await t.query(sum)).rows[0]).toEqual(want);
+  st = await t.status();
+  expect(st.tiering!.fetch.requests).toBeGreaterThan(0);
+  // Writes after eviction, replicated.
+  await t.exec(`update t set v = 'x' where id % 1000 = 0`);
+  const want2 = (await t.query(sum)).rows[0];
+  await t.replicate();
+
+  // Lazy fork: the child boots from indexes and pulls data on demand.
+  const child = await t.fork(`${id}-c`);
+  expect((await child.query(sum)).rows[0]).toEqual(want2);
+  const cs = await child.status();
+  expect(cs.tiering!.fetch.chunks).toBeGreaterThan(0);
+  await child.exec(`insert into t values (9999999, 'child')`);
+  await expect(t.destroy()).rejects.toThrow(/forks still read/);
+  await child.detach();
+  await t.destroy();
+  expect((await child.query(`select count(*)::int c from t`)).rows[0].c).toBe(60001);
+  // A cold restart of the detached child, with the parent gone: wipe its object and restore.
+  await child.resetFromRemote();
+  expect((await child.query(`select v from t where id = 9999999`)).rows[0].v).toBe("child");
+  await child.destroy();
+}, 600_000);

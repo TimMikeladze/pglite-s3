@@ -8,7 +8,8 @@ import type { RpcResult } from "../types";
  *   POST /v1/tenants/:tenant/exec         { sql }                       -> QueryResult[]
  *   POST /v1/tenants/:tenant/transaction  { statements, rowMode? }      -> QueryResult[]
  *   GET  /v1/tenants/:tenant/status                                      -> TenantStatus
- *   POST /v1/tenants/:tenant/replicate    { base? }                      -> replication status
+ *   POST /v1/tenants/:tenant/replicate    { base?, detach? }             -> replication status
+ *   POST /v1/tenants/:tenant/evict        { bytes? }                     -> { freed, chunks }
  *   POST /v1/tenants/:tenant/gc           { minAgeMs? }                  -> { deleted }
  *   POST /v1/tenants/:tenant/reset-from-remote                           -> replication status
  *   POST /v1/tenants/:tenant/destroy      { confirm: <tenant> }          -> { destroyed, objectsDeleted }
@@ -20,7 +21,9 @@ import type { RpcResult } from "../types";
  * query, exec, transaction, status and history for that one tenant only (403 otherwise).
  *
  * Errors: { error: { message, code?, detail?, hint?, position?, fenced? } } with 400 (SQL),
- * 401 (auth), 404, 409 (fenced, or a conflict such as an existing fork target) or 500.
+ * 401 (auth), 404, 409 (fenced, or a conflict such as an existing fork target), 503 with
+ * retryable: true (cold data was fetched while running a multi-statement exec; send it again)
+ * or 500.
  */
 
 const json = (body: unknown, status = 200) =>
@@ -52,7 +55,7 @@ async function safeEqual(a: string, b: string) {
 
 function reply<T>(r: RpcResult<T>) {
   if (r.ok) return json(r.result);
-  const status = r.error.invalid ? 400 : r.error.fenced || r.error.conflict ? 409 : r.error.code ? 400 : /invalid tenant|holds tenant|refusing to destroy/.test(r.error.message) ? 400 : 500;
+  const status = r.error.retryable ? 503 : r.error.invalid ? 400 : r.error.fenced || r.error.conflict ? 409 : r.error.code ? 400 : /invalid tenant|holds tenant|refusing to destroy/.test(r.error.message) ? 400 : 500;
   return json({ error: r.error }, status);
 }
 
@@ -115,7 +118,9 @@ export async function handleRequest(req: Request, env: PgliteEnv): Promise<Respo
       case "GET status":
         return reply(await stub.status(tenant));
       case "POST replicate":
-        return reply(await stub.replicate(tenant, { base: !!body.base }));
+        return reply(await stub.replicate(tenant, { base: !!body.base, detach: !!body.detach }));
+      case "POST evict":
+        return reply(await stub.evict(tenant, { bytes: body.bytes === undefined ? undefined : Number(body.bytes) }));
       case "POST gc":
         return reply(await stub.collectGarbage(tenant, { minAgeMs: body.minAgeMs }));
       case "POST reset-from-remote":

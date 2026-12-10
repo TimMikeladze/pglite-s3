@@ -1,6 +1,7 @@
 import type { DOStorageFS, FsNode } from "../fs/do-storage-fs";
 import type { BlobStore } from "./blobstore";
-import { decodeNodes, decodePack, encodeNodes, encodePack } from "./pack";
+import { decodeIndex, decodeNodes, decodePack, encodeIndex, encodeNodes, encodePack } from "./pack";
+import { Fetcher } from "../tiering/fetcher";
 
 /**
  * Replicates a DOStorageFS to object storage as a chain of immutable packs.
@@ -9,6 +10,13 @@ import { decodeNodes, decodePack, encodeNodes, encodePack } from "./pack";
  *   <prefix>/b/<hi>/<n>.pack           base snapshot packs (consistent cut at version hi)
  *   <prefix>/d/<hi>/<n>.pack           delta packs: chunks with version in (lo, hi]
  *   <prefix>/n/<hi>.json.gz            node table (paths, sizes) as of cut hi
+ *   <prefix>/i/<hi>.idx                where each chunk of a cut lives (pack, byte range)
+ *   <prefix>/c/<hi>/<n>.pack           packs copied from a parent when a fork detaches
+ *
+ * Tiering: packs are written uncompressed (chunks are already compressed) so any chunk can be
+ * read with a range request, and every commit uploads a location index. A base then *refers* to
+ * chunks that are already in object storage instead of uploading them again, a restore can be
+ * lazy (indexes + node table only), and local storage can drop cold chunks and fetch them back.
  *
  * A restore applies base + deltas keeping the highest version per chunk, then installs the
  * newest node table. Every cut is crash-consistent, so Postgres simply runs crash recovery.
@@ -27,8 +35,8 @@ export interface Head {
   writer: string;
   hi: number;
   nodes: string;
-  base: { hi: number; packs: string[]; bytes: number; nodes?: string; at?: string } | null;
-  deltas: { lo: number; hi: number; packs: string[]; bytes: number; nodes?: string; at?: string }[];
+  base: { hi: number; packs: string[]; bytes: number; nodes?: string; at?: string; index?: string } | null;
+  deltas: { lo: number; hi: number; packs: string[]; bytes: number; nodes?: string; at?: string; index?: string }[];
   deltaBytes: number;
   updatedAt: string;
   /** Set on a fork until its first rebase: where its inherited packs live, and its pin. */
@@ -57,6 +65,16 @@ interface ShipState {
   packs: string[];
   bytes: number;
   nodes: string;
+  /** Packs written without gzip, with a location index (tiering). */
+  tiered?: boolean;
+  /** Detach: copy referenced packs owned by other databases into this one. */
+  detach?: boolean;
+  /** Base only: older packs this base refers to, and their size. */
+  refPacks?: string[];
+  refBytes?: number;
+  /** Detach: foreign pack key -> copied key. */
+  remap?: Record<string, string>;
+  index?: string;
 }
 
 interface RepState {
@@ -79,6 +97,12 @@ export interface ReplicatorOptions {
   writerId?: string;
   /** Parallel pack downloads during restore. Default 6. */
   restoreConcurrency?: number;
+  /**
+   * Write range-readable packs plus location indexes, so bases refer to existing data, restores
+   * and forks can be lazy, and local storage can evict cold chunks. Default: on when chunks are
+   * compressed at rest (tiered packs are not gzipped, so uncompressed chunks would ship ~8x larger).
+   */
+  tiering?: boolean;
   log?: (msg: string, extra?: Record<string, unknown>) => void;
 }
 
@@ -101,7 +125,7 @@ async function hashNodes(nodes: FsNode[]): Promise<string> {
 export class Replicator {
   readonly fs: DOStorageFS;
   readonly store: BlobStore;
-  readonly opts: Required<Omit<ReplicatorOptions, "log">> & Pick<ReplicatorOptions, "log">;
+  readonly opts: Required<Omit<ReplicatorOptions, "log" | "tiering">> & Pick<ReplicatorOptions, "log" | "tiering">;
   private head: Head | null = null;
   private etag: string | null = null;
   private state: RepState;
@@ -191,10 +215,17 @@ export class Replicator {
    * Restore the database from object storage into the (wiped) local store.
    * Call before PGlite boots. Returns false when there is nothing to restore.
    */
-  async restore(): Promise<boolean> {
+  async restore(o: { lazy?: boolean } = {}): Promise<boolean> {
     const { head, etag } = await this.readHead();
     if (!head) return false;
     const t0 = Date.now();
+    if (Replicator.indexed(head)) {
+      await this.restoreIndexed(head, o.lazy ?? false);
+      this.head = head;
+      this.etag = etag;
+      this.log("restored", { hi: head.hi, lazy: o.lazy ?? false, indexes: 1 + head.deltas.length, ms: Date.now() - t0 });
+      return true;
+    }
     this.fs.wipe();
     const packs = [...(head.base?.packs ?? []), ...head.deltas.flatMap((d) => d.packs)];
     // Packs are applied with "highest version wins", so order does not matter: fetch in parallel.
@@ -221,6 +252,38 @@ export class Replicator {
     this.etag = etag;
     this.log("restored", { hi: head.hi, packs: packs.length, chunks, ms: Date.now() - t0 });
     return true;
+  }
+
+  /** Every cut in HEAD has a location index: the database can be restored lazily. */
+  static indexed(head: Head) {
+    return !!head.base?.index && head.deltas.every((d) => !!d.index);
+  }
+
+  /**
+   * Restore from location indexes: chunk locations and the node table, no chunk data. With
+   * `lazy`, chunks are fetched on first read; otherwise everything is fetched now.
+   */
+  private async restoreIndexed(head: Head, lazy: boolean) {
+    this.fs.wipe();
+    const keys = [head.base!.index!, ...head.deltas.map((d) => d.index!)];
+    let next = 0;
+    const worker = async () => {
+      while (next < keys.length) {
+        const key = keys[next++];
+        const obj = await this.store.get(key);
+        if (!obj) throw new Error(`restore: missing index ${key} referenced by HEAD`);
+        const ix = await decodeIndex(obj.body);
+        this.fs.atomic(() => this.fs.restoreLocs(ix));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, keys.length) }, worker));
+    const nodesObj = await this.store.get(head.nodes);
+    if (!nodesObj) throw new Error(`restore: missing node table ${head.nodes}`);
+    const restoredNodes = await decodeNodes(nodesObj.body);
+    this.fs.restoreNodes(restoredNodes, head.hi);
+    this.state = { lastHi: head.hi, ship: null, fenced: null, nodes: { key: head.nodes, hash: await hashNodes(restoredNodes) } };
+    this.save();
+    if (!lazy) await new Fetcher(this.fs, this.store).fetchAll();
   }
 
   /**
@@ -262,11 +325,14 @@ export class Replicator {
   }
 
   private finishCommitLocally(ship: ShipState) {
-    this.state.lastHi = ship.hi;
-    if (ship.nodesHash) this.state.nodes = { key: ship.nodes, hash: ship.nodesHash };
-    this.state.ship = null;
-    if (this.fs.openCut) this.fs.endCut();
-    this.save();
+    this.fs.atomic(() => {
+      if (ship.tiered && this.fs.openCut) this.fs.commitLocs(ship.kind, ship.hi, ship.remap);
+      this.state.lastHi = ship.hi;
+      if (ship.nodesHash) this.state.nodes = { key: ship.nodes, hash: ship.nodesHash };
+      this.state.ship = null;
+      if (this.fs.openCut) this.fs.endCut();
+      this.save();
+    });
   }
 
   private chooseKind(): "base" | "delta" | null {
@@ -282,7 +348,7 @@ export class Replicator {
    * Ship (or continue shipping) one cut. Stops early when `budgetMs` is exceeded and returns
    * `{ more: true }`; call again (e.g. from a Durable Object alarm) to continue.
    */
-  async step({ budgetMs = 20_000, forceBase = false }: { budgetMs?: number; forceBase?: boolean } = {}): Promise<{ more: boolean; committed?: number }> {
+  async step({ budgetMs = 20_000, forceBase = false, detach = false }: { budgetMs?: number; forceBase?: boolean; detach?: boolean } = {}): Promise<{ more: boolean; committed?: number }> {
     if (this.state.fenced) throw new FencedError(this.state.fenced);
     if (!this.opened) await this.open();
     if (this.state.fenced) throw new FencedError(this.state.fenced);
@@ -294,22 +360,25 @@ export class Replicator {
         this.state.ship = ship = null;
       }
       if (!ship) {
-        const kind = forceBase ? "base" : this.chooseKind();
+        const kind = forceBase || detach ? "base" : this.chooseKind();
         if (!kind) return { more: false };
         const lo = kind === "base" ? 0 : this.state.lastHi;
-        const cut = this.fs.beginCut(lo);
+        // Once any chunk may be remote-only, every cut must be indexed (a base must refer to it).
+        const tiered = (this.opts.tiering ?? !!this.fs.codec) || this.fs.tiered;
+        const cut = this.fs.beginCut(lo, { refs: tiered && kind === "base" });
         // Object names embed the writer id: a fenced writer can upload garbage, but can never
         // overwrite objects that the current owner's HEAD references.
         const tag = `${pad(cut.hi)}-${this.opts.writerId.slice(0, 8)}`;
         const nodesHash = await hashNodes(cut.nodes);
         let nodesKey: string;
-        if (this.state.nodes && this.state.nodes.hash === nodesHash && this.head?.nodes === this.state.nodes.key) {
+        const ownNodes = !detach || this.state.nodes?.key.startsWith(this.opts.prefix + "/");
+        if (ownNodes && this.state.nodes && this.state.nodes.hash === nodesHash && this.head?.nodes === this.state.nodes.key) {
           nodesKey = this.state.nodes.key; // structure unchanged: reuse the committed node table
         } else {
           nodesKey = this.key("n", `${tag}.json.gz`);
           await this.store.put(nodesKey, await encodeNodes(cut.nodes));
         }
-        ship = { kind, lo, hi: cut.hi, cursor: { phase: 0, fid: -1, idx: -1 }, packs: [], bytes: 0, nodes: nodesKey, nodesHash };
+        ship = { kind, lo, hi: cut.hi, cursor: { phase: 0, fid: -1, idx: -1 }, packs: [], bytes: 0, nodes: nodesKey, nodesHash, tiered, detach };
         this.state.ship = ship;
         this.save();
         this.log("cut", { kind, lo, hi: cut.hi });
@@ -317,18 +386,30 @@ export class Replicator {
       while (ship.cursor) {
         if (Date.now() - t0 > budgetMs) return { more: true };
         const { chunks, next } = this.fs.readCut(ship.cursor, this.opts.packBytes);
+        const s = ship;
         if (chunks.length) {
-          // Chunks already compressed at rest gain little from gzip; skip it to save CPU.
-          const { bytes, raw } = await encodePack(chunks, { fmt: this.fs.chunkFormat, gzip: !this.fs.codec });
-          const tag = `${pad(ship.hi)}-${this.opts.writerId.slice(0, 8)}`;
-          const key = this.key(ship.kind === "base" ? "b" : "d", tag, `${ship.packs.length.toString().padStart(6, "0")}.pack`);
+          // Chunks already compressed at rest gain little from gzip; skip it to save CPU. Tiered
+          // packs are never gzipped: each chunk must be readable with a range request.
+          const fmt = this.fs.chunkFormat;
+          const { bytes, raw, locs } = await encodePack(chunks, { fmt, gzip: !s.tiered && !this.fs.codec });
+          const tag = `${pad(s.hi)}-${this.opts.writerId.slice(0, 8)}`;
+          const key = this.key(s.kind === "base" ? "b" : "d", tag, `${s.packs.length.toString().padStart(6, "0")}.pack`);
           await this.store.put(key, bytes);
-          ship.packs.push(key);
-          ship.bytes += bytes.length;
+          this.fs.atomic(() => {
+            if (s.tiered && locs) this.fs.addShipLocs(key, bytes.length, fmt, locs);
+            s.packs.push(key);
+            s.bytes += bytes.length;
+            s.cursor = next;
+            this.save();
+          });
           this.log("pack", { key, chunks: chunks.length, raw, stored: bytes.length });
+        } else {
+          s.cursor = next;
+          this.save();
         }
-        ship.cursor = next;
-        this.save();
+      }
+      if (ship.tiered && !ship.index) {
+        if (!(await this.finishIndex(ship, t0, budgetMs))) return { more: true };
       }
       await this.commit(ship);
       this.lastError = null;
@@ -340,46 +421,127 @@ export class Replicator {
     }
   }
 
+  /**
+   * Tiered cuts: copy foreign packs (detach), then upload the location index. Returns false when
+   * the time budget ran out (progress is saved; call step() again).
+   */
+  private async finishIndex(ship: ShipState, t0: number, budgetMs: number): Promise<boolean> {
+    if (ship.kind === "base" && !ship.refPacks) {
+      const refs = this.fs.cutRefPacks();
+      ship.refPacks = refs.map((r) => r.key);
+      ship.refBytes = refs.reduce((n, r) => n + r.bytes, 0);
+      ship.remap = {};
+      this.save();
+    }
+    if (ship.detach) {
+      // A detached database owns all its data: copy packs that belong to the database it was
+      // forked from. Copies keep their byte layout, so the index only needs the new key.
+      const tag = `${pad(ship.hi)}-${this.opts.writerId.slice(0, 8)}`;
+      const foreign = (ship.refPacks ?? []).filter((k) => !k.startsWith(this.opts.prefix + "/"));
+      for (const [i, from] of foreign.entries()) {
+        if (ship.remap![from]) continue;
+        if (Date.now() - t0 > budgetMs) return false;
+        const obj = await this.store.get(from);
+        if (!obj) throw new Error(`detach: missing pack ${from}`);
+        const to = this.key("c", tag, `${i.toString().padStart(6, "0")}.pack`);
+        await this.store.put(to, obj.body);
+        ship.remap![from] = to;
+        this.save();
+      }
+    }
+    const remap = ship.remap ?? {};
+    const ix = this.fs.cutIndex(remap);
+    const key = this.key("i", `${pad(ship.hi)}-${this.opts.writerId.slice(0, 8)}.idx`);
+    await this.store.put(key, await encodeIndex(ix));
+    ship.refPacks = (ship.refPacks ?? []).map((k) => remap[k] ?? k);
+    ship.index = key;
+    this.save();
+    return true;
+  }
+
   private async commit(ship: ShipState) {
     const prev = this.head;
     const now = new Date().toISOString();
-    const next: Head =
-      ship.kind === "base" || !prev
-        ? {
-            v: 1, epoch: prev?.epoch ?? 1, writer: this.opts.writerId, hi: ship.hi, nodes: ship.nodes,
-            base: { hi: ship.hi, packs: ship.packs, bytes: ship.bytes, nodes: ship.nodes, at: now },
-            deltas: [], deltaBytes: 0, updatedAt: now, parent: null,
-          }
-        : {
-            ...prev, hi: ship.hi, nodes: ship.nodes, writer: this.opts.writerId, updatedAt: now,
-            deltas: [...prev.deltas, { lo: ship.lo, hi: ship.hi, packs: ship.packs, bytes: ship.bytes, nodes: ship.nodes, at: now }],
-            deltaBytes: prev.deltaBytes + ship.bytes,
-          };
+    const index = ship.index ? { index: ship.index } : {};
+    let next: Head;
+    if (ship.kind === "base" || !prev) {
+      const packs = [...ship.packs, ...(ship.refPacks ?? []).filter((k) => !ship.packs.includes(k))];
+      next = {
+        v: 1, epoch: prev?.epoch ?? 1, writer: this.opts.writerId, hi: ship.hi, nodes: ship.nodes,
+        base: { hi: ship.hi, packs, bytes: ship.bytes + (ship.refBytes ?? 0), nodes: ship.nodes, at: now, ...index },
+        deltas: [], deltaBytes: 0, updatedAt: now, parent: null,
+      };
+      // A fork's base may still refer to data owned by the database it was forked from: keep the
+      // pins on those owners (they only ever shrink, so they are rewritten after the commit).
+      const foreign = this.foreignKeys(next);
+      if (foreign.size) {
+        const pins = [...foreign.keys()].map((owner) => this.pinKeyIn(owner));
+        for (const [owner, keys] of foreign) {
+          if (!prev?.parent?.pins?.includes(this.pinKeyIn(owner))) await this.writePin(owner, keys);
+        }
+        next.parent = { prefix: prev?.parent?.prefix ?? [...foreign.keys()][0], hi: prev?.parent?.hi ?? 0, pins };
+      }
+    } else {
+      next = {
+        ...prev, hi: ship.hi, nodes: ship.nodes, writer: this.opts.writerId, updatedAt: now,
+        deltas: [...prev.deltas, { lo: ship.lo, hi: ship.hi, packs: ship.packs, bytes: ship.bytes, nodes: ship.nodes, at: now, ...index }],
+        deltaBytes: prev.deltaBytes + ship.bytes,
+      };
+    }
     const etag = await this.putHead(next, this.etag ? { ifMatch: this.etag } : { ifNoneMatch: "*" });
     if (!etag) return this.fence("HEAD changed underneath us (another writer committed); refusing to continue");
     this.head = next;
     this.etag = etag;
     this.finishCommitLocally(ship);
-    this.log("commit", { kind: ship.kind, hi: ship.hi, packs: ship.packs.length, bytes: ship.bytes });
+    this.log("commit", { kind: ship.kind, hi: ship.hi, packs: ship.packs.length, refs: ship.refPacks?.length ?? 0, bytes: ship.bytes });
 
-    // Garbage: on a rebase, the whole previous chain. Deltas keep their node tables so that
-    // any version in HEAD can be forked from.
+    // Garbage: on a rebase, whatever the previous chain held that the new base does not refer to.
+    // Deltas keep their node tables so that any version in HEAD can be forked from.
     if (ship.kind === "base" && prev) {
-      const old = new Set<string>([
-        prev.nodes,
-        ...(prev.base?.packs ?? []),
-        ...(prev.base?.nodes ? [prev.base.nodes] : []),
-        ...prev.deltas.flatMap((d) => [...d.packs, ...(d.nodes ? [d.nodes] : [])]),
-      ]);
-      old.delete(next.nodes);
+      const keep = new Set(Replicator.keysOf(next));
+      const old = Replicator.keysOf(prev).filter((k) => !keep.has(k));
       try {
-        await this.deleteUnpinned([...old]);
-        // A fork that rebased no longer needs its parent's packs.
-        if (prev.parent?.pins?.length) await this.store.delete(prev.parent.pins);
+        await this.deleteUnpinned(old);
+        const foreign = this.foreignKeys(next);
+        for (const [owner, keys] of foreign) await this.writePin(owner, keys);
+        const stale = (prev.parent?.pins ?? []).filter((p) => !next.parent?.pins.includes(p));
+        if (stale.length) await this.store.delete(stale);
       } catch (e) {
         this.log("gc failed (orphans are harmless; run collectGarbage later)", { error: String(e) });
       }
     }
+  }
+
+  /** Every object a HEAD refers to (excluding HEAD itself). */
+  static keysOf(h: Head): string[] {
+    return [
+      h.nodes,
+      ...(h.base?.packs ?? []),
+      ...(h.base?.nodes ? [h.base.nodes] : []),
+      ...(h.base?.index ? [h.base.index] : []),
+      ...h.deltas.flatMap((d) => [...d.packs, ...(d.nodes ? [d.nodes] : []), ...(d.index ? [d.index] : [])]),
+    ];
+  }
+
+  /** Keys in `h` owned by other databases, grouped by owner. */
+  private foreignKeys(h: Head): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    for (const k of new Set(Replicator.keysOf(h))) {
+      if (k.startsWith(this.opts.prefix + "/")) continue;
+      const owner = ownerOf(k);
+      if (!out.has(owner)) out.set(owner, []);
+      out.get(owner)!.push(k);
+    }
+    return out;
+  }
+
+  private pinKeyIn(owner: string) {
+    return `${owner}/pins/${this.opts.prefix.split("/").pop()}.json`;
+  }
+
+  private async writePin(owner: string, keys: string[]) {
+    const pin: Pin = { child: this.opts.prefix, keys, createdAt: new Date().toISOString() };
+    await this.store.put(this.pinKeyIn(owner), new TextEncoder().encode(JSON.stringify(pin)));
   }
 
   private async pinnedKeys(): Promise<Set<string>> {
@@ -411,14 +573,12 @@ export class Replicator {
   async collectGarbage({ minAgeMs = 60 * 60 * 1000 } = {}) {
     const { head } = await this.readHead();
     if (!head) return { deleted: 0 };
-    const live = new Set([
-      this.key("HEAD"), head.nodes,
-      ...(head.base?.packs ?? []), ...(head.base?.nodes ? [head.base.nodes] : []),
-      ...head.deltas.flatMap((d) => [...d.packs, ...(d.nodes ? [d.nodes] : [])]),
-    ]);
+    const live = new Set([this.key("HEAD"), ...Replicator.keysOf(head)]);
     if (this.state.ship) {
       live.add(this.state.ship.nodes);
       for (const p of this.state.ship.packs) live.add(p);
+      if (this.state.ship.index) live.add(this.state.ship.index);
+      for (const p of Object.values(this.state.ship.remap ?? {})) live.add(p);
     }
     const pinned = await this.pinnedKeys();
     const all = await this.store.list(this.opts.prefix + "/");
@@ -433,12 +593,12 @@ export class Replicator {
 }
 
 /**
- * The database prefix that owns an object key. Keys are `<prefix>/b|d/<tag>/<n>.pack` or
- * `<prefix>/n/<tag>.json.gz`, so parse from the end: a tenant may itself be named "b", "d" or "n".
+ * The database prefix that owns an object key. Keys are `<prefix>/b|d|c/<tag>/<n>.pack`,
+ * `<prefix>/n/<tag>.json.gz` or `<prefix>/i/<tag>.idx`, so parse from the end: a tenant may itself be named "b", "d" or "n".
  */
 export const ownerOf = (key: string) => {
   const parts = key.split("/");
-  const strip = key.endsWith(".pack") ? 3 : key.endsWith(".json.gz") ? 2 : 0;
+  const strip = key.endsWith(".pack") ? 3 : key.endsWith(".json.gz") || key.endsWith(".idx") ? 2 : 0;
   if (!strip || parts.length <= strip) throw new Error(`not a pglite-s3 data key: ${key}`);
   return parts.slice(0, -strip).join("/");
 };
@@ -529,7 +689,10 @@ export async function forkDatabase(
     if (!nodes) throw new ForkError(`version ${at} predates per-version file tables; fork the latest version instead`, 400);
 
     // Pin every referenced key in the database that owns it.
-    const keys = [...head.base.packs, ...deltas.flatMap((d) => d.packs), nodes];
+    const keys = [
+      ...head.base.packs, ...(head.base.index ? [head.base.index] : []),
+      ...deltas.flatMap((d) => [...d.packs, ...(d.index ? [d.index] : [])]), nodes,
+    ];
     const byOwner = new Map<string, string[]>();
     for (const k of keys) {
       const owner = ownerOf(k);

@@ -31,6 +31,8 @@ export class PgliteS3Error extends Error {
   fenced?: boolean;
   conflict?: boolean;
   invalid?: boolean;
+  /** Cold data was fetched while running the request; sending it again will succeed. */
+  retryable?: boolean;
   status: number;
   constructor(status: number, e: RpcError) {
     super(e.message);
@@ -89,8 +91,17 @@ export class TenantClient {
   }
 
   /** Force an immediate replication to object storage (optionally a full base snapshot). */
-  replicate(opts: { base?: boolean } = {}) {
+  replicate(opts: { base?: boolean; detach?: boolean } = {}) {
     return this.call<Record<string, unknown>>("POST", "replicate", opts);
+  }
+
+  /**
+   * Drop cold data from the tenant's local storage now (it stays in object storage and is
+   * fetched back on first read). Commits pending changes first. Mostly for testing; the server
+   * evicts on its own past PGLITE_LOCAL_MAX_MB.
+   */
+  evict(opts: { bytes?: number } = {}) {
+    return this.call<{ freed: number; chunks: number }>("POST", "evict", opts);
   }
 
   collectGarbage(opts: { minAgeMs?: number } = {}) {
@@ -111,7 +122,7 @@ export class TenantClient {
    * its own. Afterwards the parent can garbage-collect or be destroyed independently.
    */
   detach() {
-    return this.replicate({ base: true });
+    return this.replicate({ base: true, detach: true });
   }
 
   /** Versions that can be forked from, and forks that currently share this tenant's data. */

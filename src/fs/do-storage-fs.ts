@@ -67,12 +67,6 @@ export interface DOStorageFSOptions {
   onFlush?: () => void;
   /** Compress chunks at rest (e.g. createZstdCodec()). Can be added to an existing database. */
   codec?: ChunkCodec;
-  /**
-   * EXPERIMENTAL tiering hook. When a chunk is absent locally and `tier.isRemote(fid, idx)` says
-   * it lives elsewhere, the read fails with EIO and the miss is recorded (see takeMisses()). The
-   * caller fetches the chunks asynchronously, installs them with installChunks(), and retries.
-   */
-  tier?: { isRemote(fid: number, idx: number): boolean };
   debug?: boolean;
 }
 
@@ -86,7 +80,25 @@ class FsError extends Error {
   }
 }
 
-export class ChunkMiss extends Error {}
+/** Where a committed chunk lives in object storage. */
+export interface RemoteLoc {
+  fid: number;
+  idx: number;
+  ver: number;
+  key: string;
+  off: number;
+  len: number;
+  fmt: number;
+}
+
+/** Index rows: 7 u32 per chunk (fid, idx, ver, pack, off, len, fmt), pack indexes into `packs`. */
+export type { IndexRows } from "../replication/pack";
+import type { IndexRows } from "../replication/pack";
+
+/** Files whose chunks may be evicted: main-fork segments of relations, at least 1MB. */
+const EVICTABLE_PATH = /\/base\/\d+\/\d+(\.\d+)?$/;
+const MIN_EVICT_FILE = 1 << 20;
+const WINDOW_SHIFT = 6; // LRU granularity: 64 chunks = 4MB
 
 const norm = (p: string): string => {
   const parts = p.split("/").filter((s) => s && s !== ".");
@@ -124,8 +136,12 @@ export class DOStorageFS extends BaseFilesystem {
   private readonly dirtyLimit: number;
   private readonly onFlush?: () => void;
   readonly codec?: ChunkCodec;
-  private readonly tier?: { isRemote(fid: number, idx: number): boolean };
   private misses = new Map<number, { fid: number; idx: number }>();
+  /** Last access tick per 4MB window, for eviction order (in memory; unknown = coldest). */
+  private windowTick = new Map<number, number>();
+  private tick = 0;
+  /** True when some chunk may live only in object storage (fs_loc rows without local data). */
+  private hasLocs = false;
   /** Stored chunk format: 1 = raw (legacy), 2 = tagged (raw or compressed). */
   private fmt = 2;
   stats = { flushes: 0, chunkReads: 0, chunkWrites: 0, cacheHits: 0 };
@@ -137,7 +153,6 @@ export class DOStorageFS extends BaseFilesystem {
     this.dirtyLimit = Math.max(1, Math.floor((opts.maxDirtyBytes ?? 8 * 2 ** 20) / CHUNK_SIZE));
     this.onFlush = opts.onFlush;
     this.codec = opts.codec;
-    this.tier = opts.tier;
     this.load();
   }
 
@@ -150,6 +165,14 @@ export class DOStorageFS extends BaseFilesystem {
     sql.exec(`CREATE INDEX IF NOT EXISTS fs_chunk_ver ON fs_chunk(ver)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS fs_cow(fid INTEGER NOT NULL, idx INTEGER NOT NULL, ver INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(fid, idx)) WITHOUT ROWID`);
     sql.exec(`CREATE TABLE IF NOT EXISTS fs_meta(k TEXT PRIMARY KEY, v)`);
+    // Tiering: where committed chunks live in object storage (pack ids index fs_pack).
+    sql.exec(`CREATE TABLE IF NOT EXISTS fs_pack(id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, bytes INTEGER NOT NULL)`);
+    for (const t of ["fs_loc", "fs_ship_loc", "fs_cut_loc"]) {
+      sql.exec(`CREATE TABLE IF NOT EXISTS ${t}(fid INTEGER NOT NULL, idx INTEGER NOT NULL, ver INTEGER NOT NULL, pack INTEGER NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL, fmt INTEGER NOT NULL, PRIMARY KEY(fid, idx)) WITHOUT ROWID`);
+    }
+    // Remote chunks re-keyed to a new file id by truncate(): shipped with the next cut's index.
+    sql.exec(`CREATE TABLE IF NOT EXISTS fs_alias(fid INTEGER NOT NULL, idx INTEGER NOT NULL, ver INTEGER NOT NULL, PRIMARY KEY(fid, idx)) WITHOUT ROWID`);
+    this.hasLocs = !!sql.exec(`SELECT 1 AS x FROM fs_loc LIMIT 1`).toArray().length;
     for (const r of sql.exec<{ k: string; v: any }>(`SELECT k, v FROM fs_meta`).toArray()) {
       if (r.k === "nextFid") this.nextFid = Number(r.v);
       if (r.k === "ver") this.ver = Number(r.v);
@@ -274,6 +297,7 @@ export class DOStorageFS extends BaseFilesystem {
 
   private chunk(fid: number, idx: number): CacheEntry {
     const k = ckey(fid, idx);
+    this.windowTick.set(ckey(fid, idx >> WINDOW_SHIFT), ++this.tick);
     const hit = this.cache.get(k);
     if (hit) {
       this.stats.cacheHits++;
@@ -289,9 +313,31 @@ export class DOStorageFS extends BaseFilesystem {
     if (row) this.decodeInto(blob(row.data), data);
     const e: CacheEntry = { fid, idx, data, dirty: false };
     // Make room *before* inserting: the caller is about to use (and maybe dirty) this entry.
-    this.evict(1);
+    this.evictCache(1);
     this.cache.set(k, e);
     return e;
+  }
+
+  /** Cache entry for a chunk about to be fully overwritten: no storage read. */
+  private blankChunk(fid: number, idx: number): CacheEntry {
+    const k = ckey(fid, idx);
+    this.windowTick.set(ckey(fid, idx >> WINDOW_SHIFT), ++this.tick);
+    const hit = this.cache.get(k);
+    if (hit) {
+      this.touch(hit);
+      return hit;
+    }
+    const e: CacheEntry = { fid, idx, data: new Uint8Array(CHUNK_SIZE), dirty: false };
+    this.evictCache(1);
+    this.cache.set(k, e);
+    return e;
+  }
+
+  /** Remote-only, not cached: reading it would fault. */
+  private remoteOnly(fid: number, idx: number) {
+    if (!this.hasLocs || this.cache.has(ckey(fid, idx))) return false;
+    if (this.storage.sql.exec(`SELECT 1 AS x FROM fs_chunk WHERE fid=? AND idx=?`, fid, idx).toArray().length) return false;
+    return this.isRemote(fid, idx);
   }
 
   /** Chunk content (cache or storage) without inserting into the cache. */
@@ -308,27 +354,293 @@ export class DOStorageFS extends BaseFilesystem {
     return data;
   }
 
+  /** A chunk with no local row is either sparse (zeros) or lives only in object storage. */
+  private isRemote(fid: number, idx: number): boolean {
+    if (!this.hasLocs) return false;
+    const r = this.storage.sql.exec<{ len: number }>(`SELECT len FROM fs_loc WHERE fid=? AND idx=?`, fid, idx).toArray()[0];
+    return !!r && Number(r.len) > 0; // len 0 = an all-zero chunk: nothing to fetch
+  }
+
+  /**
+   * Fault: the chunk is in object storage only. Record it and fail the read with EIO; Postgres
+   * turns that into an ordinary ERROR, the caller fetches takeMisses() and retries the statement.
+   */
   private checkRemote(fid: number, idx: number) {
-    if (this.tier?.isRemote(fid, idx)) {
+    if (this.isRemote(fid, idx)) {
       this.misses.set(ckey(fid, idx), { fid, idx });
       throw new FsError("EIO", `chunk ${fid}:${idx} is not local`);
     }
   }
 
-  /** Chunks reads failed on since the last call (tiering experiment). */
-  takeMisses(): { fid: number; idx: number }[] {
-    const out = [...this.misses.values()];
+  /** Chunks that reads faulted on since the last call. */
+  takeMisses(): { fid: number; idx: number; size: number }[] {
+    const out = [...this.misses.values()].map((m) => ({ ...m, size: this.fidIndex.get(m.fid)?.size ?? 0 }));
     this.misses.clear();
     return out;
   }
 
-  /** Install fetched chunks (stored form) without bumping versions (tiering experiment). */
-  installChunks(chunks: { fid: number; idx: number; ver: number; data: Uint8Array }[]) {
+  /**
+   * Forget the PGlite instance that used this filesystem (after close, or after a failed boot):
+   * the base class keeps a reference to it, which would keep its wasm memory alive.
+   */
+  releaseInstance() {
+    this.flush();
+    this.pg = undefined;
+    this.fds.clear();
+  }
+
+  // ---------------------------------------------------------------- tiering
+
+  /** Run `fn` atomically (re-entrant). Used by the replicator to pair storage and state updates. */
+  atomic<T>(fn: () => T): T {
+    return this.tx(fn);
+  }
+
+  /** Some chunk may live only in object storage. */
+  get tiered() {
+    return this.hasLocs;
+  }
+
+  private packId(key: string, bytes: number): number {
+    const sql = this.storage.sql;
+    sql.exec(`INSERT INTO fs_pack(key, bytes) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET bytes=MAX(bytes, excluded.bytes)`, key, bytes);
+    return Number(sql.exec<{ id: number }>(`SELECT id FROM fs_pack WHERE key=?`, key).toArray()[0].id);
+  }
+
+  /** Record where the chunks of a just-uploaded pack live (pending until the cut commits). */
+  addShipLocs(key: string, bytes: number, fmt: number, locs: { fid: number; idx: number; ver: number; off: number; len: number }[]) {
     this.tx(() => {
-      for (const c of chunks) {
-        this.storage.sql.exec(`INSERT OR IGNORE INTO fs_chunk(fid, idx, ver, data) VALUES (?, ?, ?, ?)`, c.fid, c.idx, c.ver, c.data);
+      const id = this.packId(key, bytes);
+      for (const l of locs) {
+        this.storage.sql.exec(
+          `INSERT OR REPLACE INTO fs_ship_loc(fid, idx, ver, pack, off, len, fmt) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          l.fid, l.idx, l.ver, id, l.off, l.len, fmt,
+        );
       }
     });
+  }
+
+  /** Distinct pack keys referenced (not re-shipped) by the open base cut. */
+  cutRefPacks(): { key: string; bytes: number }[] {
+    return this.storage.sql
+      .exec<{ key: string; bytes: number }>(`SELECT key, bytes FROM fs_pack WHERE id IN (SELECT DISTINCT pack FROM fs_cut_loc) ORDER BY key`)
+      .toArray()
+      .map((r) => ({ key: String(r.key), bytes: Number(r.bytes) }));
+  }
+
+  /**
+   * The location index for the open cut: chunks shipped in it, plus (for a base) chunks it refers
+   * to in older packs. `remap` renames pack keys (packs copied during a detach).
+   */
+  cutIndex(remap: Record<string, string> = {}): IndexRows {
+    const sql = this.storage.sql;
+    const packs: string[] = [];
+    const sizes: number[] = [];
+    const slot = new Map<number, number>();
+    for (const r of sql.exec<{ id: number; key: string; bytes: number }>(
+      `SELECT id, key, bytes FROM fs_pack WHERE id IN (SELECT pack FROM fs_ship_loc UNION SELECT pack FROM fs_cut_loc)`,
+    ).toArray()) {
+      slot.set(Number(r.id), packs.length);
+      packs.push(remap[String(r.key)] ?? String(r.key));
+      sizes.push(Number(r.bytes));
+    }
+    const n = Number(sql.exec<{ c: number }>(`SELECT (SELECT COUNT(*) FROM fs_ship_loc) + (SELECT COUNT(*) FROM fs_cut_loc) AS c`).toArray()[0].c);
+    const rows = new Uint32Array(n * 7);
+    let i = 0;
+    for (const t of ["fs_ship_loc", "fs_cut_loc"]) {
+      let after = { fid: -1, idx: -1 };
+      while (true) {
+        const page = sql
+          .exec<{ fid: number; idx: number; ver: number; pack: number; off: number; len: number; fmt: number }>(
+            `SELECT fid, idx, ver, pack, off, len, fmt FROM ${t} WHERE (fid>? OR (fid=? AND idx>?)) ORDER BY fid, idx LIMIT 4096`,
+            after.fid, after.fid, after.idx,
+          )
+          .toArray();
+        for (const r of page) {
+          rows.set([Number(r.fid), Number(r.idx), Number(r.ver), slot.get(Number(r.pack))!, Number(r.off), Number(r.len), Number(r.fmt)], i * 7);
+          i++;
+        }
+        if (page.length < 4096) break;
+        after = { fid: Number(page[page.length - 1].fid), idx: Number(page[page.length - 1].idx) };
+      }
+    }
+    return { packs, sizes, rows: rows.subarray(0, i * 7) };
+  }
+
+  /**
+   * The open cut committed: its chunk locations become authoritative. A base replaces the whole
+   * table (it was built from a snapshot of it); a delta adds to it.
+   */
+  commitLocs(kind: "base" | "delta", hi: number, remap: Record<string, string> = {}) {
+    this.tx(() => {
+      const sql = this.storage.sql;
+      for (const [from, to] of Object.entries(remap)) sql.exec(`UPDATE fs_pack SET key=? WHERE key=?`, to, from);
+      if (kind === "base") {
+        sql.exec(`DELETE FROM fs_loc`);
+        sql.exec(`INSERT INTO fs_loc SELECT * FROM fs_cut_loc`);
+        sql.exec(`INSERT OR REPLACE INTO fs_loc SELECT * FROM fs_ship_loc`);
+        // Locations for files removed since the cut are dead.
+        sql.exec(`DELETE FROM fs_loc WHERE fid NOT IN (SELECT fid FROM fs_node WHERE fid > 0)`);
+        sql.exec(`DELETE FROM fs_pack WHERE id NOT IN (SELECT DISTINCT pack FROM fs_loc)`);
+      } else {
+        sql.exec(
+          `INSERT INTO fs_loc SELECT * FROM fs_ship_loc WHERE true
+           ON CONFLICT(fid, idx) DO UPDATE SET ver=excluded.ver, pack=excluded.pack, off=excluded.off, len=excluded.len, fmt=excluded.fmt
+           WHERE excluded.ver >= fs_loc.ver`,
+        );
+        sql.exec(`DELETE FROM fs_loc WHERE fid IN (SELECT DISTINCT fid FROM fs_ship_loc) AND fid NOT IN (SELECT fid FROM fs_node WHERE fid > 0)`);
+      }
+      sql.exec(`DELETE FROM fs_alias WHERE ver <= ?`, hi);
+      sql.exec(`DELETE FROM fs_ship_loc`);
+      sql.exec(`DELETE FROM fs_cut_loc`);
+      this.hasLocs = !!sql.exec(`SELECT 1 AS x FROM fs_loc LIMIT 1`).toArray().length;
+    });
+  }
+
+  /**
+   * Restore chunk locations from an index (lazy restore). Highest version per chunk wins, so
+   * indexes may be applied in any order. Caller wraps in a transaction.
+   */
+  restoreLocs(ix: IndexRows) {
+    const sql = this.storage.sql;
+    const ids = ix.packs.map((k, i) => this.packId(k, ix.sizes[i] ?? 0));
+    const r = ix.rows;
+    for (let i = 0; i < r.length; i += 7) {
+      sql.exec(
+        `INSERT INTO fs_loc(fid, idx, ver, pack, off, len, fmt) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(fid, idx) DO UPDATE SET ver=excluded.ver, pack=excluded.pack, off=excluded.off, len=excluded.len, fmt=excluded.fmt
+         WHERE excluded.ver > fs_loc.ver`,
+        r[i], r[i + 1], r[i + 2], ids[r[i + 3]], r[i + 4], r[i + 5], r[i + 6],
+      );
+    }
+    if (r.length) this.hasLocs = true;
+  }
+
+  /** Remote-only chunks of one file in [from, to], in index order. */
+  remoteLocs(fid: number, from: number, to: number, limit = 1 << 30): RemoteLoc[] {
+    return this.storage.sql
+      .exec<{ idx: number; ver: number; key: string; off: number; len: number; fmt: number }>(
+        `SELECT l.idx, l.ver, p.key, l.off, l.len, l.fmt FROM fs_loc l JOIN fs_pack p ON p.id = l.pack
+         WHERE l.fid=? AND l.idx BETWEEN ? AND ?
+           AND NOT EXISTS (SELECT 1 FROM fs_chunk c WHERE c.fid=l.fid AND c.idx=l.idx)
+         ORDER BY l.idx LIMIT ?`,
+        fid, from, to, limit,
+      )
+      .toArray()
+      .map((r) => ({ fid, idx: Number(r.idx), ver: Number(r.ver), key: String(r.key), off: Number(r.off), len: Number(r.len), fmt: Number(r.fmt) }));
+  }
+
+  /** Files that have remote-only chunks: fid, path, size, and how many chunks are remote. */
+  remoteFiles(): { fid: number; path: string; size: number; chunks: number; evictable: boolean }[] {
+    if (!this.hasLocs) return [];
+    const out = [];
+    for (const r of this.storage.sql
+      .exec<{ fid: number; c: number }>(
+        `SELECT l.fid, COUNT(*) AS c FROM fs_loc l
+         WHERE NOT EXISTS (SELECT 1 FROM fs_chunk c WHERE c.fid=l.fid AND c.idx=l.idx) GROUP BY l.fid`,
+      )
+      .toArray()) {
+      const n = this.fidIndex.get(Number(r.fid));
+      if (!n) continue;
+      out.push({ fid: n.fid, path: n.path, size: n.size, chunks: Number(r.c), evictable: this.evictable(n) });
+    }
+    return out;
+  }
+
+  /**
+   * Install fetched chunks (stored form). A chunk is installed only if its location is still the
+   * current one and no local copy appeared meanwhile; returns how many were installed.
+   */
+  installRemote(chunks: { fid: number; idx: number; ver: number; fmt: number; data: Uint8Array }[]): number {
+    let n = 0;
+    this.tx(() => {
+      const sql = this.storage.sql;
+      for (const c of chunks) {
+        if (!this.fidIndex.has(c.fid)) continue;
+        const cur = sql.exec<{ ver: number }>(`SELECT ver FROM fs_loc WHERE fid=? AND idx=?`, c.fid, c.idx).toArray()[0];
+        if (!cur || Number(cur.ver) !== c.ver) continue;
+        let data = c.data;
+        if (c.fmt !== this.fmt && data.length) {
+          if (c.fmt === 1) data = this.encode(data);
+          else {
+            const raw = new Uint8Array(CHUNK_SIZE);
+            decodeChunkInto(data, raw, this.codec);
+            data = raw;
+          }
+        }
+        sql.exec(`INSERT OR IGNORE INTO fs_chunk(fid, idx, ver, data) VALUES (?, ?, ?, ?)`, c.fid, c.idx, c.ver, data);
+        n++;
+      }
+    });
+    return n;
+  }
+
+  private evictable(n: FsNode) {
+    return n.fid > 0 && n.size >= MIN_EVICT_FILE && EVICTABLE_PATH.test(n.path);
+  }
+
+  /**
+   * Drop local copies of committed chunks, coldest 4MB windows first, until about `bytes` have
+   * been freed. Only relation data files are eligible, never a file's last chunk (relations grow
+   * by writing into it), and only chunks whose current version is in object storage.
+   *
+   * Call only when nothing above this layer caches file pages (Postgres closed: its shared
+   * buffers could otherwise write back a page into an evicted chunk) and no cut is open.
+   */
+  evict(bytes: number): { freed: number; chunks: number } {
+    if (this.cut) throw new Error("cannot evict while a replication cut is open");
+    if (bytes <= 0 || !this.hasLocs) return { freed: 0, chunks: 0 };
+    this.flush();
+    const sql = this.storage.sql;
+    const windows = sql
+      .exec<{ fid: number; w: number; b: number }>(
+        `SELECT c.fid, c.idx >> ${WINDOW_SHIFT} AS w, SUM(LENGTH(c.data)) AS b FROM fs_chunk c
+         JOIN fs_loc l ON l.fid=c.fid AND l.idx=c.idx AND l.ver=c.ver GROUP BY c.fid, w`,
+      )
+      .toArray()
+      .map((r) => ({ fid: Number(r.fid), w: Number(r.w), b: Number(r.b) }))
+      .filter((r) => {
+        const n = this.fidIndex.get(r.fid);
+        return !!n && this.evictable(n);
+      })
+      .sort((a, b) => (this.windowTick.get(ckey(a.fid, a.w)) ?? 0) - (this.windowTick.get(ckey(b.fid, b.w)) ?? 0));
+    let freed = 0;
+    let chunks = 0;
+    this.tx(() => {
+      for (const win of windows) {
+        if (freed >= bytes) break;
+        const n = this.fidIndex.get(win.fid)!;
+        const last = Math.ceil(n.size / CHUNK_SIZE) - 1;
+        const from = win.w << WINDOW_SHIFT;
+        const to = Math.min(from + (1 << WINDOW_SHIFT), last); // exclusive; keeps the last chunk
+        const gone = sql
+          .exec<{ b: number; c: number }>(
+            `SELECT COALESCE(SUM(LENGTH(data)),0) AS b, COUNT(*) AS c FROM fs_chunk c WHERE fid=? AND idx>=? AND idx<?
+             AND EXISTS (SELECT 1 FROM fs_loc l WHERE l.fid=c.fid AND l.idx=c.idx AND l.ver=c.ver)`,
+            win.fid, from, to,
+          )
+          .toArray()[0];
+        sql.exec(
+          `DELETE FROM fs_chunk WHERE fid=? AND idx>=? AND idx<?
+           AND EXISTS (SELECT 1 FROM fs_loc l WHERE l.fid=fs_chunk.fid AND l.idx=fs_chunk.idx AND l.ver=fs_chunk.ver)`,
+          win.fid, from, to,
+        );
+        for (let i = from; i < to; i++) this.cache.delete(ckey(win.fid, i));
+        freed += Number(gone.b);
+        chunks += Number(gone.c);
+      }
+    });
+    return { freed, chunks };
+  }
+
+  /** Remote-only chunk count (status). */
+  remoteChunkCount(): number {
+    if (!this.hasLocs) return 0;
+    return Number(
+      this.storage.sql
+        .exec<{ c: number }>(`SELECT COUNT(*) AS c FROM fs_loc l WHERE len > 0 AND NOT EXISTS (SELECT 1 FROM fs_chunk c WHERE c.fid=l.fid AND c.idx=l.idx)`)
+        .toArray()[0].c,
+    );
   }
 
   private decodeInto(stored: Uint8Array, into: Uint8Array) {
@@ -353,7 +665,7 @@ export class DOStorageFS extends BaseFilesystem {
     }
   }
 
-  private evict(reserve = 0) {
+  private evictCache(reserve = 0) {
     const limit = this.cacheLimit - reserve;
     if (this.cache.size <= limit) return;
     for (const [k, e] of this.cache) {
@@ -453,16 +765,48 @@ export class DOStorageFS extends BaseFilesystem {
    * Freeze a consistent cut of everything flushed since `lo` (exclusive).
    * Returns the node table as of the cut. Chunks are read with `readCut`.
    */
-  beginCut(lo: number): CutInfo {
+  beginCut(lo: number, opts: { refs?: boolean; minLiveRatio?: number } = {}): CutInfo {
     if (this.cut) throw new Error("a cut is already open");
     this.flush();
     const hi = this.ver;
     this.tx(() => {
+      const sql = this.storage.sql;
       this.ver = hi + 1;
       this.setMeta("ver", this.ver);
       this.cut = { lo, hi };
       this.setMeta("cut", JSON.stringify(this.cut));
-      this.storage.sql.exec(`DELETE FROM fs_cow`);
+      sql.exec(`DELETE FROM fs_cow`);
+      sql.exec(`DELETE FROM fs_ship_loc`);
+      sql.exec(`DELETE FROM fs_cut_loc`);
+      if (opts.refs && this.hasLocs) {
+        // A base refers to chunks already in object storage instead of re-uploading them: every
+        // chunk that is remote-only, or local and unchanged since it was shipped. Chunks in packs
+        // that are mostly garbage are re-shipped when local, so those packs can be dropped.
+        const ratio = opts.minLiveRatio ?? 0.5;
+        sql.exec(`CREATE TABLE IF NOT EXISTS fs_low_pack(id INTEGER PRIMARY KEY)`);
+        sql.exec(`DELETE FROM fs_low_pack`);
+        sql.exec(
+          `INSERT INTO fs_low_pack(id) SELECT p.id FROM fs_pack p
+           LEFT JOIN (SELECT pack, SUM(len) AS live FROM fs_loc GROUP BY pack) u ON u.pack = p.id
+           WHERE p.bytes > 0 AND COALESCE(u.live, 0) < ? * p.bytes`,
+          ratio,
+        );
+        sql.exec(
+          `INSERT INTO fs_cut_loc SELECT l.* FROM fs_loc l
+           WHERE l.fid IN (SELECT fid FROM fs_node WHERE fid > 0)
+             AND (NOT EXISTS (SELECT 1 FROM fs_chunk c WHERE c.fid=l.fid AND c.idx=l.idx)
+                  OR (l.pack NOT IN (SELECT id FROM fs_low_pack)
+                      AND EXISTS (SELECT 1 FROM fs_chunk c WHERE c.fid=l.fid AND c.idx=l.idx AND c.ver=l.ver)))`,
+        );
+        sql.exec(`DROP TABLE fs_low_pack`);
+      } else if (this.hasLocs) {
+        // Remote chunks moved to a new file id (truncate) since the last cut are part of this one.
+        sql.exec(
+          `INSERT OR REPLACE INTO fs_ship_loc SELECT l.* FROM fs_alias a JOIN fs_loc l ON l.fid=a.fid AND l.idx=a.idx
+           WHERE a.ver > ? AND a.ver <= ?`,
+          lo, hi,
+        );
+      }
     });
     this.cowSaved.clear();
     return { lo, hi, nodes: this.listNodes() };
@@ -491,7 +835,9 @@ export class DOStorageFS extends BaseFilesystem {
       const table = cur.phase === 0 ? "fs_chunk" : "fs_cow";
       const rows = this.storage.sql
         .exec<{ fid: number; idx: number; ver: number; data: unknown }>(
-          `SELECT fid, idx, ver, data FROM ${table} WHERE ver>? AND ver<=? AND (fid>? OR (fid=? AND idx>?)) ORDER BY fid, idx LIMIT 64`,
+          `SELECT fid, idx, ver, data FROM ${table} c WHERE ver>? AND ver<=? AND (fid>? OR (fid=? AND idx>?))
+           AND NOT EXISTS (SELECT 1 FROM fs_cut_loc r WHERE r.fid=c.fid AND r.idx=c.idx AND r.ver=c.ver)
+           ORDER BY fid, idx LIMIT 64`,
           lo, hi, cur.fid, cur.fid, cur.idx,
         )
         .toArray();
@@ -514,6 +860,8 @@ export class DOStorageFS extends BaseFilesystem {
       this.cut = null;
       this.setMeta("cut", null);
       this.storage.sql.exec(`DELETE FROM fs_cow`);
+      this.storage.sql.exec(`DELETE FROM fs_ship_loc`);
+      this.storage.sql.exec(`DELETE FROM fs_cut_loc`);
     });
     this.cowSaved.clear();
   }
@@ -577,6 +925,9 @@ export class DOStorageFS extends BaseFilesystem {
       }
       sql.exec(`DELETE FROM fs_chunk WHERE fid NOT IN (SELECT fid FROM fs_keep_fid)`);
       sql.exec(`DELETE FROM fs_chunk WHERE idx >= (SELECT chunks FROM fs_keep_fid k WHERE k.fid = fs_chunk.fid)`);
+      sql.exec(`DELETE FROM fs_loc WHERE fid NOT IN (SELECT fid FROM fs_keep_fid)`);
+      sql.exec(`DELETE FROM fs_loc WHERE idx >= (SELECT chunks FROM fs_keep_fid k WHERE k.fid = fs_loc.fid)`);
+      this.hasLocs = !!sql.exec(`SELECT 1 AS x FROM fs_loc LIMIT 1`).toArray().length;
       sql.exec(`DROP TABLE fs_keep_fid`);
       this.nextFid = Math.max(this.nextFid, maxFid + 1);
       this.ver = Math.max(this.ver, ver + 1);
@@ -588,7 +939,9 @@ export class DOStorageFS extends BaseFilesystem {
   /** Erase everything (used before a restore into a non-empty store). */
   wipe() {
     this.tx(() => {
-      for (const t of ["fs_node", "fs_chunk", "fs_cow", "fs_meta"]) this.storage.sql.exec(`DELETE FROM ${t}`);
+      for (const t of ["fs_node", "fs_chunk", "fs_cow", "fs_meta", "fs_pack", "fs_loc", "fs_ship_loc", "fs_cut_loc", "fs_alias"]) {
+        this.storage.sql.exec(`DELETE FROM ${t}`);
+      }
     });
     this.nodes.clear();
     this.children.clear();
@@ -599,6 +952,9 @@ export class DOStorageFS extends BaseFilesystem {
     this.cut = null;
     this.nextFid = 1;
     this.ver = 1;
+    this.hasLocs = false;
+    this.windowTick.clear();
+    this.misses.clear();
     this.load();
   }
 
@@ -715,7 +1071,8 @@ export class DOStorageFS extends BaseFilesystem {
       const idx = Math.floor(pos / CHUNK_SIZE);
       const within = pos - idx * CHUNK_SIZE;
       const take = Math.min(CHUNK_SIZE - within, length - done);
-      const e = this.chunk(n.fid, idx);
+      // A whole-chunk overwrite needs no read (and so never faults on a remote chunk).
+      const e = take === CHUNK_SIZE ? this.blankChunk(n.fid, idx) : this.chunk(n.fid, idx);
       e.data.set(src.subarray(done, done + take), within);
       this.markDirty(e);
       done += take;
@@ -772,6 +1129,10 @@ export class DOStorageFS extends BaseFilesystem {
     this.cowFile(n.fid);
     this.noteChange();
     this.storage.sql.exec(`DELETE FROM fs_chunk WHERE fid=?`, n.fid);
+    if (this.hasLocs) {
+      this.storage.sql.exec(`DELETE FROM fs_loc WHERE fid=?`, n.fid);
+      this.storage.sql.exec(`DELETE FROM fs_alias WHERE fid=?`, n.fid);
+    }
     this.storage.sql.exec(`DELETE FROM fs_node WHERE path=?`, n.path);
     this.dropCachedFile(n.fid);
     this.dropNode(n.path);
@@ -803,19 +1164,39 @@ export class DOStorageFS extends BaseFilesystem {
         this.fidIndex.delete(oldFid);
         this.fidIndex.set(newFid, n);
         for (let i = 0; i < keep; i++) {
+          if (this.remoteOnly(oldFid, i)) {
+            // Truncation must not fail (Postgres truncates in a critical section): move the
+            // remote location to the new id instead of reading the data.
+            sql.exec(
+              `INSERT OR REPLACE INTO fs_loc(fid, idx, ver, pack, off, len, fmt)
+               SELECT ?, idx, ?, pack, off, len, fmt FROM fs_loc WHERE fid=? AND idx=?`,
+              newFid, this.ver, oldFid, i,
+            );
+            sql.exec(`INSERT OR REPLACE INTO fs_alias(fid, idx, ver) VALUES (?, ?, ?)`, newFid, i, this.ver);
+            this.noteChange();
+            continue;
+          }
           const src = this.readChunkRaw(oldFid, i);
           const fresh: CacheEntry = { fid: newFid, idx: i, data: src, dirty: false };
-          this.evict(1);
+          this.evictCache(1);
           this.cache.set(ckey(newFid, i), fresh);
           this.markDirty(fresh);
         }
         this.cowFile(oldFid);
         sql.exec(`DELETE FROM fs_chunk WHERE fid=?`, oldFid);
+        if (this.hasLocs) {
+          sql.exec(`DELETE FROM fs_loc WHERE fid=?`, oldFid);
+          sql.exec(`DELETE FROM fs_alias WHERE fid=?`, oldFid);
+        }
         this.dropCachedFile(oldFid);
       } else {
         // Few chunks removed: write zero-length tombstones so restores cannot resurrect them.
         this.cowFile(n.fid, keep);
         this.dropCachedFile(n.fid, keep);
+        if (this.hasLocs) {
+          sql.exec(`DELETE FROM fs_loc WHERE fid=? AND idx>=?`, n.fid, keep);
+          sql.exec(`DELETE FROM fs_alias WHERE fid=? AND idx>=?`, n.fid, keep);
+        }
         for (let i = keep; i < total; i++) {
           sql.exec(
             `INSERT INTO fs_chunk(fid, idx, ver, data) VALUES (?, ?, ?, ?)
@@ -824,8 +1205,9 @@ export class DOStorageFS extends BaseFilesystem {
           );
         }
       }
-      // Zero the tail of the last surviving chunk.
-      if (len % CHUNK_SIZE !== 0 && keep > 0) {
+      // Zero the tail of the last surviving chunk. A remote-only tail keeps its old bytes past
+      // EOF: they are never readable, since files only grow by writing from EOF onwards.
+      if (len % CHUNK_SIZE !== 0 && keep > 0 && !this.remoteOnly(n.fid, keep - 1)) {
         const e = this.chunk(n.fid, keep - 1);
         e.data.fill(0, len % CHUNK_SIZE);
         this.markDirty(e);
