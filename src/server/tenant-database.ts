@@ -1,0 +1,284 @@
+import { DurableObject } from "cloudflare:workers";
+import { PGlite, type Results } from "@electric-sql/pglite";
+import * as wasm from "../wasm/generated/index";
+import manifest from "../wasm/generated/manifest.json";
+import { installWasmShim } from "../wasm/shim";
+import { bundledExtensions } from "../wasm/extensions";
+import { DOStorageFS } from "../fs/do-storage-fs";
+import { fromDurableObjectStorage } from "../fs/storage";
+import { Replicator, FencedError } from "../replication/replicator";
+import { R2Store, S3Store, type BlobStore, type R2BucketLike } from "../replication/blobstore";
+import { DEFAULT_POSTGRESQL_CONF, INITIAL_MEMORY } from "../config";
+import { DRIVER_PARSERS } from "./parsers";
+import type { QueryResult, RpcResult, Statement, RowMode, TenantStatus } from "../types";
+
+export interface PgliteEnv {
+  /** Durable Object namespace bound to TenantDatabase. */
+  TENANT_DB: DurableObjectNamespace;
+  /** Shared secret for the HTTP API (Authorization: Bearer ...). */
+  PGLITE_TOKEN?: string;
+  /** R2 bucket binding for replication (preferred on Cloudflare). */
+  BUCKET?: R2BucketLike;
+  /** Or any S3-compatible store. */
+  S3_ENDPOINT?: string;
+  S3_BUCKET?: string;
+  S3_REGION?: string;
+  S3_ACCESS_KEY_ID?: string;
+  S3_SECRET_ACCESS_KEY?: string;
+  /** Key prefix under which tenants live. Default "tenants". */
+  PGLITE_PREFIX?: string;
+  /** Delay before shipping changes to object storage. Default 1000ms. */
+  PGLITE_REPLICATION_DELAY_MS?: string;
+  /** Comma-separated extensions to load at boot (must be bundled). Default: all bundled. */
+  PGLITE_EXTENSIONS?: string;
+  /** Extra postgresql.conf lines, comma-separated. */
+  PGLITE_POSTGRESQL_CONF?: string;
+  /** Chunk cache size in MB. Default 16. */
+  PGLITE_CACHE_MB?: string;
+  /**
+   * Max time one replication alarm may run. A Durable Object does not serve requests while an
+   * alarm handler runs, so this bounds query stalls during large ships. Default 300ms.
+   */
+  PGLITE_REPLICATION_SLICE_MS?: string;
+}
+
+const TENANT_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+
+export function storeFromEnv(env: PgliteEnv): BlobStore | null {
+  if (env.BUCKET) return new R2Store(env.BUCKET);
+  if (env.S3_ENDPOINT && env.S3_BUCKET && env.S3_ACCESS_KEY_ID && env.S3_SECRET_ACCESS_KEY) {
+    return new S3Store({
+      endpoint: env.S3_ENDPOINT,
+      bucket: env.S3_BUCKET,
+      region: env.S3_REGION ?? "auto",
+      accessKeyId: env.S3_ACCESS_KEY_ID,
+      secretAccessKey: env.S3_SECRET_ACCESS_KEY,
+    });
+  }
+  return null;
+}
+
+const errorOf = (e: any) => ({
+  message: String(e?.message ?? e),
+  code: e?.code as string | undefined,
+  detail: e?.detail as string | undefined,
+  hint: e?.hint as string | undefined,
+  position: e?.position as string | undefined,
+  fenced: e instanceof FencedError || e?.name === "FencedError" || undefined,
+});
+
+const toResult = (r: Results<any>): QueryResult => ({
+  rows: r.rows,
+  fields: r.fields.map((f) => ({ name: f.name, dataTypeID: f.dataTypeID })),
+  affectedRows: r.affectedRows ?? 0,
+});
+
+/**
+ * One Postgres database per Durable Object (one per tenant).
+ * PGDATA lives in this object's SQLite storage; changes replicate to R2/S3 in the background.
+ */
+export class TenantDatabase extends DurableObject<PgliteEnv> {
+  private fs?: DOStorageFS;
+  private rep: Replicator | null = null;
+  private pg?: PGlite;
+  private storageReady?: Promise<void>;
+  private pgReady?: Promise<PGlite>;
+  private alarmSet = false;
+  private bootMs = 0;
+  private fencedReason: string | null = null;
+
+  // ------------------------------------------------------------------ lifecycle
+
+  private ensureStorage(tenant: string): Promise<void> {
+    if (!TENANT_RE.test(tenant)) return Promise.reject(new Error(`invalid tenant id "${tenant}"`));
+    this.storageReady ??= this.ctx.blockConcurrencyWhile(async () => {
+      const storage = fromDurableObjectStorage(this.ctx.storage as any);
+      const cacheBytes = Number(this.env.PGLITE_CACHE_MB ?? 16) * 2 ** 20;
+      const fs = new DOStorageFS(storage, { cacheBytes, maxDirtyBytes: cacheBytes / 2, onFlush: () => this.scheduleReplication() });
+      const bound = fs.getMeta("tenant");
+      if (bound && bound !== tenant) throw new Error(`this object holds tenant "${bound}", not "${tenant}"`);
+      if (!bound) fs.putMeta("tenant", tenant);
+      const store = storeFromEnv(this.env);
+      if (store) {
+        const prefix = `${(this.env.PGLITE_PREFIX ?? "tenants").replace(/\/+$/, "")}/${tenant}`;
+        this.rep = new Replicator(fs, store, {
+          prefix,
+          packBytes: 2 * 2 ** 20,
+          log: (m, x) => console.log(`[pglite-s3 ${tenant}] ${m}`, x ?? ""),
+        });
+        if (fs.isEmpty() && (await this.rep.remoteExists())) await this.rep.restore();
+        try {
+          await this.rep.open();
+        } catch (e) {
+          if (!(e instanceof FencedError)) throw e;
+          this.fencedReason = e.message;
+        }
+      }
+      this.fs = fs;
+    }).catch((e) => {
+      this.storageReady = undefined;
+      throw e;
+    });
+    return this.storageReady;
+  }
+
+  private ensurePg(tenant: string): Promise<PGlite> {
+    this.pgReady ??= (async () => {
+      await this.ensureStorage(tenant);
+      return this.ctx.blockConcurrencyWhile(async () => {
+        installWasmShim(wasm.PRECOMPILED, wasm.EXTENSION_BUNDLES);
+        const t0 = Date.now();
+        const names = (this.env.PGLITE_EXTENSIONS ?? manifest.extensions.join(","))
+          .split(",").map((s) => s.trim()).filter(Boolean);
+        const extra = (this.env.PGLITE_POSTGRESQL_CONF ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+        const pg = await PGlite.create({
+          fs: this.fs!,
+          pgliteWasmModule: wasm.pgliteWasm,
+          initdbWasmModule: wasm.initdbWasm,
+          fsBundle: new Blob([wasm.pgliteData]),
+          initialMemory: INITIAL_MEMORY,
+          postgresqlconf: [...DEFAULT_POSTGRESQL_CONF, ...extra],
+          extensions: bundledExtensions(names, wasm.EXTENSION_BUNDLES),
+        });
+        this.bootMs = Date.now() - t0;
+        this.pg = pg;
+        return pg;
+      });
+    })().catch((e) => {
+      this.pgReady = undefined;
+      throw e;
+    });
+    return this.pgReady;
+  }
+
+  private async writable(tenant: string) {
+    await this.ensureStorage(tenant);
+    const reason = this.fencedReason ?? this.rep?.fenced;
+    if (reason) throw new FencedError(`database is fenced: ${reason}`);
+    return this.ensurePg(tenant);
+  }
+
+  private scheduleReplication(delayMs?: number) {
+    if (!this.rep || this.alarmSet) return;
+    this.alarmSet = true;
+    const delay = delayMs ?? Number(this.env.PGLITE_REPLICATION_DELAY_MS ?? 1000);
+    void this.ctx.storage.setAlarm(Date.now() + delay);
+  }
+
+  async alarm() {
+    this.alarmSet = false;
+    const tenant = this.fs?.getMeta("tenant") ?? (await this.ctx.storage.sql.exec(`SELECT v FROM fs_meta WHERE k='tenant'`).toArray()[0]?.v);
+    if (!tenant) return;
+    await this.ensureStorage(String(tenant));
+    if (!this.rep || this.rep.fenced) return;
+    try {
+      // Short slices: requests queued behind this alarm run between slices.
+      const r = await this.rep.step({ budgetMs: Number(this.env.PGLITE_REPLICATION_SLICE_MS ?? 300) });
+      if (r.more || this.rep.pending) this.scheduleReplication(r.more ? 0 : undefined);
+    } catch (e) {
+      if (e instanceof FencedError) {
+        this.fencedReason = e.message;
+        console.error(`[pglite-s3 ${tenant}] fenced: ${e.message}`);
+        return;
+      }
+      console.error(`[pglite-s3 ${tenant}] replication failed, retrying`, String(e));
+      this.scheduleReplication(5_000);
+    }
+  }
+
+  // ------------------------------------------------------------------ RPC API
+
+  private async run<T>(fn: () => Promise<T>): Promise<RpcResult<T>> {
+    try {
+      return { ok: true, result: await fn() };
+    } catch (e) {
+      return { ok: false, error: errorOf(e) };
+    }
+  }
+
+  query(tenant: string, sql: string, params: unknown[] = [], opts: { rowMode?: RowMode } = {}) {
+    return this.run(async () => {
+      const pg = await this.writable(tenant);
+      return toResult(await pg.query(sql, params, { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS }));
+    });
+  }
+
+  exec(tenant: string, sql: string) {
+    return this.run(async () => {
+      const pg = await this.writable(tenant);
+      return (await pg.exec(sql, { parsers: DRIVER_PARSERS })).map(toResult);
+    });
+  }
+
+  transaction(tenant: string, statements: Statement[], opts: { rowMode?: RowMode } = {}) {
+    return this.run(async () => {
+      const pg = await this.writable(tenant);
+      return pg.transaction(async (tx) => {
+        const out: QueryResult[] = [];
+        for (const s of statements) {
+          out.push(toResult(await tx.query(s.sql, s.params ?? [], { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS })));
+        }
+        return out;
+      });
+    });
+  }
+
+  status(tenant: string) {
+    return this.run(async (): Promise<TenantStatus> => {
+      await this.ensureStorage(tenant);
+      const pg = this.pg;
+      let dbSize: number | null = null;
+      if (pg) dbSize = Number((await pg.query<{ s: string }>(`select pg_database_size(current_database())::text s`)).rows[0].s);
+      return {
+        tenant,
+        booted: !!pg,
+        wasmHeapBytes: (pg as any)?.mod?.HEAPU8?.byteLength ?? null,
+        bootMs: this.bootMs,
+        databaseBytes: dbSize,
+        storedBytes: this.fs!.storedBytes(),
+        fs: this.fs!.stats,
+        fenced: this.fencedReason ?? this.rep?.fenced ?? null,
+        replication: this.rep ? this.rep.status() : null,
+      };
+    });
+  }
+
+  /** Force replication now (optionally a full base snapshot); waits until committed. */
+  replicate(tenant: string, opts: { base?: boolean } = {}) {
+    return this.run(async () => {
+      await this.ensureStorage(tenant);
+      if (!this.rep) throw new Error("replication is not configured (set BUCKET or S3_* bindings)");
+      this.pg && (await this.pg.syncToFs());
+      let r = await this.rep.step({ budgetMs: 25_000, forceBase: opts.base });
+      while (r.more && this.rep.status().shipping) r = await this.rep.step({ budgetMs: 25_000 });
+      return this.rep.status();
+    });
+  }
+
+  collectGarbage(tenant: string, opts: { minAgeMs?: number } = {}) {
+    return this.run(async () => {
+      await this.ensureStorage(tenant);
+      if (!this.rep) throw new Error("replication is not configured");
+      return this.rep.collectGarbage(opts);
+    });
+  }
+
+  /**
+   * Throw away local state and restore from object storage. Use after a fencing event to make
+   * this object follow the copy in the bucket.
+   */
+  resetFromRemote(tenant: string) {
+    return this.run(async () => {
+      await this.ensureStorage(tenant);
+      if (!this.rep) throw new Error("replication is not configured");
+      await this.pg?.close().catch(() => {});
+      this.pg = undefined;
+      this.pgReady = undefined;
+      const ok = await this.rep.restore();
+      if (!ok) throw new Error("nothing to restore: no HEAD in object storage");
+      this.fencedReason = null;
+      await this.rep.open();
+      return this.rep.status();
+    });
+  }
+}

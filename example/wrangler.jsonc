@@ -1,0 +1,21 @@
+{
+  "$schema": "../node_modules/wrangler/config-schema.json",
+  "name": "pglite-s3",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-01",
+  // Postgres in WASM needs more than the default 30s CPU for big queries / base snapshots.
+  "limits": { "cpu_ms": 300000 },
+  "rules": [
+    { "type": "CompiledWasm", "globs": ["**/*.wasm"], "fallthrough": false },
+    { "type": "Data", "globs": ["**/*.data", "**/*.bin"], "fallthrough": false }
+  ],
+  "durable_objects": { "bindings": [{ "name": "TENANT_DB", "class_name": "TenantDatabase" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TenantDatabase"] }],
+  // Replication target. Use R2 (below) or set S3_* vars/secrets instead.
+  "r2_buckets": [{ "binding": "BUCKET", "bucket_name": "pglite-s3" }],
+  "vars": {
+    "PGLITE_PREFIX": "tenants",
+    "PGLITE_REPLICATION_DELAY_MS": "1000"
+  }
+  // Secrets: wrangler secret put PGLITE_TOKEN
+}

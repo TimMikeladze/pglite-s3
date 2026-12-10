@@ -1,0 +1,94 @@
+import type { PgliteEnv, TenantDatabase } from "./tenant-database";
+import type { RpcResult } from "../types";
+
+/**
+ * HTTP API (all JSON, all require `Authorization: Bearer <PGLITE_TOKEN>`):
+ *
+ *   POST /v1/tenants/:tenant/query        { sql, params?, rowMode? }   -> QueryResult
+ *   POST /v1/tenants/:tenant/exec         { sql }                       -> QueryResult[]
+ *   POST /v1/tenants/:tenant/transaction  { statements, rowMode? }      -> QueryResult[]
+ *   GET  /v1/tenants/:tenant/status                                      -> TenantStatus
+ *   POST /v1/tenants/:tenant/replicate    { base? }                      -> replication status
+ *   POST /v1/tenants/:tenant/gc           { minAgeMs? }                  -> { deleted }
+ *   POST /v1/tenants/:tenant/reset-from-remote                           -> replication status
+ *   GET  /healthz
+ *
+ * Errors: { error: { message, code?, detail?, hint?, position?, fenced? } } with 400 (SQL),
+ * 401 (auth), 404, 409 (fenced) or 500.
+ */
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+async function safeEqual(a: string, b: string) {
+  const enc = new TextEncoder();
+  const [x, y] = await Promise.all([crypto.subtle.digest("SHA-256", enc.encode(a)), crypto.subtle.digest("SHA-256", enc.encode(b))]);
+  const ua = new Uint8Array(x), ub = new Uint8Array(y);
+  let diff = 0;
+  for (let i = 0; i < ua.length; i++) diff |= ua[i] ^ ub[i];
+  return diff === 0;
+}
+
+function reply<T>(r: RpcResult<T>) {
+  if (r.ok) return json(r.result);
+  const status = r.error.fenced ? 409 : r.error.code ? 400 : /invalid tenant|holds tenant/.test(r.error.message) ? 400 : 500;
+  return json({ error: r.error }, status);
+}
+
+export function tenantStub(env: PgliteEnv, tenant: string): DurableObjectStub<TenantDatabase> {
+  const ns = env.TENANT_DB as unknown as DurableObjectNamespace<TenantDatabase>;
+  return ns.get(ns.idFromName(tenant));
+}
+
+export async function handleRequest(req: Request, env: PgliteEnv): Promise<Response> {
+  const url = new URL(req.url);
+  if (url.pathname === "/healthz") return json({ ok: true });
+
+  if (!env.PGLITE_TOKEN) return json({ error: { message: "PGLITE_TOKEN is not configured" } }, 500);
+  const auth = req.headers.get("authorization") ?? "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  if (!token || !(await safeEqual(token, env.PGLITE_TOKEN))) return json({ error: { message: "unauthorized" } }, 401);
+
+  const m = /^\/v1\/tenants\/([^/]+)\/([a-z-]+)$/.exec(url.pathname);
+  if (!m) return json({ error: { message: "not found" } }, 404);
+  const tenant = decodeURIComponent(m[1]);
+  const action = m[2];
+  const stub = tenantStub(env, tenant);
+  let body: any = {};
+  if (req.method === "POST") {
+    try {
+      body = await req.json();
+    } catch {
+      body = {};
+    }
+  }
+  const need = (k: string) => {
+    if (body[k] === undefined) throw new Error(`missing "${k}"`);
+    return body[k];
+  };
+
+  try {
+    switch (`${req.method} ${action}`) {
+      case "POST query":
+        return reply(await stub.query(tenant, need("sql"), body.params ?? [], { rowMode: body.rowMode }));
+      case "POST exec":
+        return reply(await stub.exec(tenant, need("sql")));
+      case "POST transaction":
+        return reply(await stub.transaction(tenant, need("statements"), { rowMode: body.rowMode }));
+      case "GET status":
+        return reply(await stub.status(tenant));
+      case "POST replicate":
+        return reply(await stub.replicate(tenant, { base: !!body.base }));
+      case "POST gc":
+        return reply(await stub.collectGarbage(tenant, { minAgeMs: body.minAgeMs }));
+      case "POST reset-from-remote":
+        return reply(await stub.resetFromRemote(tenant));
+      default:
+        return json({ error: { message: `unknown route ${req.method} ${action}` } }, 404);
+    }
+  } catch (e: any) {
+    return json({ error: { message: String(e?.message ?? e) } }, /missing/.test(String(e?.message)) ? 400 : 500);
+  }
+}
+
+export default { fetch: handleRequest } satisfies ExportedHandler<PgliteEnv>;

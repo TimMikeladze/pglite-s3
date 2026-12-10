@@ -1,6 +1,5 @@
 node_modules/
 .wrangler/
-spike/src/precompiled/
-spike/src/*.wasm
-spike/src/*.data
+src/wasm/generated/
+example/.dev.vars
 *.log

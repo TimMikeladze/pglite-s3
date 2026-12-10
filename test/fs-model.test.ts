@@ -1,0 +1,66 @@
+import { test, expect } from "bun:test";
+import { DOStorageFS, CHUNK_SIZE } from "../src/fs/do-storage-fs";
+import { sqliteStorage } from "./helpers";
+
+// Randomized model test: DOStorageFS (tiny cache, frequent flushes, reopen) vs a Map<string, Uint8Array>.
+function rng(seed: number) { return () => ((seed = (Math.imul(seed ^ (seed >>> 15), 2246822519) + 0x9e3779b9) >>> 0) / 2 ** 32); }
+
+for (const seed of Array.from({ length: 40 }, (_, i) => i + 1)) {
+  test(`model seed ${seed}`, () => {
+    const r = rng(seed);
+    const storage = sqliteStorage();
+    let fs = new DOStorageFS(storage, { cacheBytes: 3 * CHUNK_SIZE, maxDirtyBytes: 2 * CHUNK_SIZE });
+    const model = new Map<string, Uint8Array>();
+    fs.mkdir("/d");
+    const names = ["/d/a", "/d/b", "/d/c", "/d/e"];
+    const heap = new Uint8Array(4 * CHUNK_SIZE + 10);
+    for (let step = 0; step < 1500; step++) {
+      const name = names[Math.floor(r() * names.length)];
+      const op = r();
+      if (!model.has(name) || op < 0.05) {
+        fs.writeFile(name, "");
+        model.set(name, new Uint8Array(0));
+      } else if (op < 0.6) {
+        const pos = Math.floor(r() * 3 * CHUNK_SIZE);
+        const len = 1 + Math.floor(r() * (r() < 0.5 ? 9000 : 2 * CHUNK_SIZE));
+        for (let i = 0; i < len; i++) heap[i + 7] = Math.floor(r() * 256);
+        const fd = fs.open(name);
+        fs.write(fd, heap.buffer as any, 7, len, pos);
+        fs.close(fd);
+        const cur = model.get(name)!;
+        const next = new Uint8Array(Math.max(cur.length, pos + len));
+        next.set(cur); next.set(heap.subarray(7, 7 + len), pos);
+        model.set(name, next);
+      } else if (op < 0.68) {
+        const len = Math.floor(r() * 3 * CHUNK_SIZE);
+        fs.truncate(name, len);
+        const cur = model.get(name)!;
+        const next = new Uint8Array(len); next.set(cur.subarray(0, Math.min(len, cur.length)));
+        model.set(name, next);
+      } else if (op < 0.72) {
+        const to = names[Math.floor(r() * names.length)];
+        fs.rename(name, to);
+        model.set(to, model.get(name)!);
+        if (to !== name) model.delete(name);
+      } else if (op < 0.75) {
+        fs.unlink(name); model.delete(name);
+      } else if (op < 0.8) {
+        fs.flush();
+        fs = new DOStorageFS(storage, { cacheBytes: 3 * CHUNK_SIZE, maxDirtyBytes: 2 * CHUNK_SIZE });
+      }
+      // verify a random file fully
+      const check = names[Math.floor(r() * names.length)];
+      const want = model.get(check);
+      if (!want) { expect(() => fs.lstat(check)).toThrow(); continue; }
+      expect(fs.lstat(check).size).toBe(want.length);
+      const out = new Uint8Array(want.length + 5);
+      const fd = fs.open(check);
+      const n = fs.read(fd, out, 5, want.length, 0);
+      fs.close(fd);
+      expect(n).toBe(want.length);
+      const got = out.subarray(5);
+      let bad = -1; for (let i = 0; i < want.length; i++) if (got[i] !== want[i]) { bad = i; break; }
+      if (bad >= 0) throw new Error(`seed ${seed} step ${step}: ${check} differs at byte ${bad} (size ${want.length})`);
+    }
+  });
+}

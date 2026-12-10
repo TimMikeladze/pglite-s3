@@ -1,0 +1,67 @@
+import { test, expect } from "bun:test";
+import { pgTable, serial, text, integer, boolean, timestamp, jsonb, bigint } from "drizzle-orm/pg-core";
+import { eq, sql, desc } from "drizzle-orm";
+import { createClient, PgliteS3Error } from "../src/client/index";
+import { drizzleTenant } from "../src/client/drizzle";
+
+// Requires `wrangler dev` of example/ on :8787 (PGLITE_TOKEN=dev-token). Skipped otherwise.
+const url = process.env.PGLITE_URL ?? "http://127.0.0.1:8787";
+const up = await fetch(`${url}/healthz`).then((r) => r.ok, () => false);
+const client = createClient({ url, token: "dev-token" });
+
+const users = pgTable("users", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  age: integer("age"),
+  active: boolean("active").default(true),
+  meta: jsonb("meta").$type<{ tags: string[] }>(),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  big: bigint("big", { mode: "number" }),
+});
+
+test.skipIf(!up)("drizzle over HTTP, per tenant, with migrations-style batches", async () => {
+  const tenantId = `drz-${Date.now()}`;
+  const t = client.tenant(tenantId);
+  await t.transaction([
+    { sql: `create table users(id serial primary key, name text not null, age int, active boolean default true, meta jsonb, created_at timestamptz not null default now(), big bigint)` },
+    { sql: `create index on users(name)` },
+  ]);
+  const db = drizzleTenant(t, { schema: { users } });
+  const inserted = await db.insert(users).values([
+    { name: "ada", age: 36, meta: { tags: ["math"] }, big: 9007199254740991 },
+    { name: "linus", age: 54, active: false, meta: { tags: ["kernel"] } },
+  ]).returning();
+  expect(inserted.length).toBe(2);
+  expect(inserted[0].createdAt).toBeInstanceOf(Date);
+  const rows = await db.select().from(users).where(eq(users.active, true));
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toMatchObject({ name: "ada", age: 36, active: true, meta: { tags: ["math"] }, big: 9007199254740991 });
+  await db.update(users).set({ age: sql`${users.age} + 1` }).where(eq(users.name, "linus"));
+  const [l] = await db.select({ age: users.age }).from(users).where(eq(users.name, "linus"));
+  expect(l.age).toBe(55);
+  const agg = await db.select({ n: sql<number>`count(*)::int` }).from(users);
+  expect(agg[0].n).toBe(2);
+  const ex = await db.execute(sql`select name from users order by id desc limit 1`);
+  expect((ex as any).rows?.[0]?.name ?? (ex as any)[0]?.name).toBe("linus");
+  // atomic batch: second statement fails -> nothing applied
+  await expect(t.transaction([{ sql: `insert into users(name) values ('x')` }, { sql: `insert into nope values (1)` }])).rejects.toBeInstanceOf(PgliteS3Error);
+  expect((await t.query<{ c: number }>(`select count(*)::int c from users`)).rows[0].c).toBe(2);
+  // SQL errors come back structured
+  try { await t.query(`select * from users where`); } catch (e: any) { expect(e.code).toBe("42601"); expect(e.status).toBe(400); }
+}, 120_000);
+
+test.skipIf(!up)("tenants are isolated and run concurrently", async () => {
+  const ids = Array.from({ length: 6 }, (_, i) => `iso-${Date.now()}-${i}`);
+  await Promise.all(ids.map(async (id, i) => {
+    const t = client.tenant(id);
+    await t.exec(`create table k(v int); insert into k select generate_series(1, ${(i + 1) * 100});`);
+  }));
+  const counts = await Promise.all(ids.map(async (id) => (await client.tenant(id).query<{ c: number }>(`select count(*)::int c from k`)).rows[0].c));
+  expect(counts).toEqual([100, 200, 300, 400, 500, 600]);
+}, 300_000);
+
+test.skipIf(!up)("auth and validation", async () => {
+  const bad = createClient({ url, token: "nope" }).tenant("x");
+  await expect(bad.query("select 1")).rejects.toMatchObject({ status: 401 });
+  await expect(client.tenant("../etc").query("select 1")).rejects.toMatchObject({ status: 400 });
+});
