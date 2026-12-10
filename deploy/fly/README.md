@@ -14,7 +14,8 @@ in `iad` (`PGLITE_FLY_REGION`, `PGLITE_FLY_ORG`, default `personal`). Re-running
 code. The endpoint is `https://<app>.fly.dev` on Fly's shared IPv4, which is free.
 
 The Machine suspends when Fly's proxy sees no traffic and resumes on the next request with memory
-intact, so open tenants stay warm. If Fly can't resume it, the Machine cold-starts: SQLite files are on
+intact, so Bun and Postgres's code are already loaded. Tenants idle for 60 s were closed before that
+and reopen from the volume. If Fly can't resume it, the Machine cold-starts: SQLite files are on
 the volume and every commit is in the Tigris journal (`PGLITE_JOURNAL=objects`), so nothing is lost
 either way. Snapshots ship every 5 minutes.
 
@@ -37,7 +38,8 @@ usage a month once a card is on the account.
 ## Limits
 
 - One Machine. Tenants are single-writer; don't `fly scale count` past 1.
-- 512MB fits about 4 tenants active at once (tenants idle for 60 s are closed, `PGLITE_TENANT_IDLE_MS`).
+- 512MB fits about 4 tenants active at once. A tenant is closed after 60 s without requests
+  (`PGLITE_TENANT_IDLE_MS`); one with changes not yet in a snapshot ships them first.
   Use `PGLITE_FLY_MEMORY=1024` for about 9.
 - The first request after a cold start waits for the Machine, Bun and the tenant's Postgres to boot.
   A resume from suspend skips most of that.

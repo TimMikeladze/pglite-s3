@@ -23,9 +23,12 @@ volume_gb=${PGLITE_FLY_VOLUME_GB:-1}
 log() { printf '\n== %s\n' "$*"; }
 
 log "app $app ($region)"
-fly apps list --json | grep -q "\"$app\"" || fly apps create "$app" --org "$org" >/dev/null
+# Captured first: `grep -q` exiting early would SIGPIPE fly and fail the pipeline under pipefail.
+apps=$(fly apps list --json)
+grep -q "\"$app\"" <<<"$apps" || fly apps create "$app" --org "$org" >/dev/null
 
-if ! fly volumes list -a "$app" --json | grep -q '"pglite_data"'; then
+volumes=$(fly volumes list -a "$app" --json)
+if ! grep -q '"pglite_data"' <<<"$volumes"; then
   fly volumes create pglite_data -a "$app" -r "$region" -s "$volume_gb" --yes >/dev/null
 fi
 
@@ -36,11 +39,17 @@ if ! grep -q AWS_ENDPOINT_URL_S3 <<<"$secrets"; then
 fi
 
 generated=""
+token=""
 if [[ -n ${PGLITE_TOKEN:-} ]]; then
-  fly secrets set -a "$app" --stage PGLITE_TOKEN="$PGLITE_TOKEN" >/dev/null
+  token=$PGLITE_TOKEN
 elif ! grep -q PGLITE_TOKEN <<<"$secrets"; then
   generated=$(openssl rand -hex 32)
-  fly secrets set -a "$app" --stage PGLITE_TOKEN="$generated" >/dev/null
+  token=$generated
+fi
+# On stdin, so the token never appears in a process listing. Single-quoted: a # would start a comment.
+if [[ -n $token ]]; then
+  [[ $token != *"'"* && $token != *$'\n'* ]] || { echo "PGLITE_TOKEN can't contain ' or a newline"; exit 1; }
+  printf "PGLITE_TOKEN='%s'\n" "$token" | fly secrets import -a "$app" --stage >/dev/null
 fi
 
 log "deploy"
@@ -48,10 +57,12 @@ fly deploy . -a "$app" -c deploy/fly/fly.toml --dockerfile deploy/fly/Dockerfile
   --primary-region "$region" --ha=false --vm-memory "$memory" \
   -e S3_BUCKET="$app" -e S3_REGION=auto --yes
 
+ok=""
 for _ in $(seq 1 30); do
-  curl -sf -m 20 "https://$app.fly.dev/healthz" >/dev/null && break
+  curl -sf -m 20 "https://$app.fly.dev/healthz" >/dev/null && { ok=1; break; }
   sleep 5
 done
+[[ -n $ok ]] || { echo "https://$app.fly.dev/healthz is not answering; see: fly logs -a $app"; exit 1; }
 
 echo
 echo "PGLITE_URL=https://$app.fly.dev"

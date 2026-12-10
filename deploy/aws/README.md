@@ -85,7 +85,8 @@ bun run deploy:aws --dry-run                         # build the image, check th
 `https://<elastic-ip>` with a Let's Encrypt IP certificate (6-day, renewed by Caddy), or
 `https://$PGLITE_DOMAIN` once its A record points at the printed IP. It creates, if missing: the bucket
 `<name>-<account>-<region>`, the SSM parameters `/<name>/token` and `/<name>/image`, the role and
-instance profile `<name>-ec2` (S3 on that bucket, those parameters, ECR read, SSM agent), the ECR
+instance profile `<name>-ec2` (S3 on that bucket, `/<name>/*` parameters, pulls from that repository,
+the SSM agent's own calls; not the managed policies, which read every parameter and repository), the ECR
 repository, the security group `<name>` (80 and 443), an Elastic IP and, if the region has none, a
 default VPC. A re-run pushes the new image and runs `deploy/aws/ec2/up.sh` on the instance over SSM,
 which removes the old container before starting the new one.
@@ -118,8 +119,10 @@ Limits:
 - One instance, no automatic replacement. If it dies, re-run the script: a new instance recovers each
   tenant from the bucket on its first request.
 - The container gets the instance's memory minus 400MB, plus 2GB of swap. An open tenant takes about
-  80–100MB; tenants idle for 60 s are closed (`PGLITE_TENANT_IDLE_MS`), so the limit is on tenants active
-  at once.
+  80–100MB. A tenant is closed after 60 s without requests (`PGLITE_TENANT_IDLE_MS`), shipping any
+  changes not yet in a snapshot first, so the limit is on tenants active at once.
+- Instance type, spot and disk size apply when the instance is launched. To change them, terminate the
+  instance (cancel its spot request first) and re-run; tenants recover from the bucket.
 - Standard CPU credits: sustained load above 20% of the two vCPUs is throttled instead of billed.
 
 ### One Fargate task (`bun run deploy:aws:fargate`)
@@ -134,8 +137,11 @@ override with `PGLITE_CPU` / `PGLITE_MEMORY`) through ECS Express Mode, which pr
 balancer and HTTPS endpoint, and replaces the task if it dies. It creates, if missing: the bucket, the
 SSM parameter `/<name>/token`, the roles `<name>-infra`, `<name>-execution` and `<name>-task`, the ECR
 repository, the `default` cluster and, if the region has none, a default VPC. About $65–70/month fixed
-(task $36, load balancer $16–22, public IPv4 about $11), plus the same S3 costs. The service stays at
-exactly one task; tenants are single-writer.
+(task $36, load balancer $16–22, public IPv4 about $11), plus the same S3 costs. The service runs one
+task. Express Mode deploys canary by default, which would run the old and new task side by side and
+have them fence each other's tenants, so the script sets the service to a rolling deployment that
+stops the old task first (`minimumHealthyPercent=0, maximumPercent=100`): each deploy has a short
+outage instead. I haven't run this against Express Mode, so check the first deploy.
 
 Without the script:
 

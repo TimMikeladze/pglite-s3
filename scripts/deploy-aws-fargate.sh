@@ -27,6 +27,21 @@ export AWS_REGION=$region AWS_PAGER=""
 
 log() { printf '\n== %s\n' "$*"; }
 
+# Write the token through a 0600 file, so it never appears in a process listing.
+put_token() {
+  local f; f=$(umask 077; mktemp)
+  NAME="$param" VALUE="$1" bun -e 'console.log(JSON.stringify({ Name: process.env.NAME, Value: process.env.VALUE, Type: "SecureString", Overwrite: true }))' > "$f"
+  aws ssm put-parameter --cli-input-json "file://$f" >/dev/null
+  rm -f "$f"
+}
+
+# Express Mode deploys canary by default: old and new task run side by side for minutes, and two
+# hosts serving one tenant fence each other. Stop the old task before starting the new one.
+one_at_a_time() {
+  aws ecs update-service --cluster default --service "$name" \
+    --deployment-configuration 'strategy=ROLLING,minimumHealthyPercent=0,maximumPercent=100' >/dev/null
+}
+
 # Fargate in Express Mode runs x86_64.
 log "build $repo:$tag"
 docker buildx build --platform linux/amd64 -t "$repo:$tag" --load .
@@ -78,10 +93,10 @@ fi
 log "token (SSM $param)"
 generated=""
 if [[ -n ${PGLITE_TOKEN:-} ]]; then
-  aws ssm put-parameter --name "$param" --type SecureString --value "$PGLITE_TOKEN" --overwrite >/dev/null
+  put_token "$PGLITE_TOKEN"
 elif ! aws ssm get-parameter --name "$param" >/dev/null 2>&1; then
   generated=$(openssl rand -hex 32)
-  aws ssm put-parameter --name "$param" --type SecureString --value "$generated" >/dev/null
+  put_token "$generated"
 fi
 
 log "IAM roles"
@@ -123,6 +138,7 @@ service_arn="arn:aws:ecs:$region:$account:service/default/$name"
 req=$(mktemp); trap 'rm -f "$req"' EXIT
 if aws ecs describe-express-gateway-service --service-arn "$service_arn" --query 'service.status.statusCode' --output text 2>/dev/null | grep -qv INACTIVE; then
   log "update service $name"
+  one_at_a_time
   request | bun -e '
     const r = JSON.parse(await Bun.stdin.text());
     for (const k of ["serviceName", "cluster", "infrastructureRoleArn"]) delete r[k];
@@ -132,6 +148,7 @@ else
   log "create service $name"
   request > "$req"
   aws ecs create-express-gateway-service --cli-input-json "file://$req" >/dev/null
+  one_at_a_time
 fi
 
 log "waiting for the service (a first deploy provisions a load balancer)"
@@ -145,6 +162,10 @@ for _ in $(seq 1 90); do
   fi
   sleep 10
 done
+if ! curl -sf "$url/healthz" >/dev/null 2>&1; then
+  echo "${url:-the service} is not answering /healthz after 15 minutes; check the service in the ECS console"
+  exit 1
+fi
 
 echo
 echo "PGLITE_URL=$url"

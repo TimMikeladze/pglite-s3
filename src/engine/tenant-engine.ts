@@ -383,9 +383,18 @@ export class TenantEngine {
     return this.host.createPg(this.fs!, extra);
   }
 
-  /** Shut Postgres down and make every commit durable. The next call boots it again. */
+  /**
+   * Shut Postgres down and make every commit durable. The next call boots it again. Throws when
+   * the journal append failed: those changes are only local, so keep this engine (the next
+   * request retries the append) instead of discarding it.
+   */
   close() {
-    return this.host.exclusive(() => this.closePg());
+    return this.host.exclusive(async () => {
+      await this.closePg();
+      if (this.journal && this.fs && (this.jBacklog.length || this.fs.journalNeedsAppend)) {
+        throw new Error("journal append pending after close");
+      }
+    });
   }
 
   /** Shut Postgres down (it checkpoints); the next request boots it again. */

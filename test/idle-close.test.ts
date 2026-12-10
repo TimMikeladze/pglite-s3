@@ -34,7 +34,10 @@ test("with a journal, a reopened tenant keeps its local copy and can still write
   const store = new MemoryStore();
   const h = host({ PGLITE_DATA_DIR: mkdtempSync(join(tmpdir(), "idle-j-")), PGLITE_JOURNAL: "objects" }, store);
   await ok(h.api("a").exec("a", "create table t(id int); insert into t select generate_series(1, 100);"));
+  // The 10-minute ship timer is pending: closeIdle ships now instead of waiting for it.
   await h.closeIdle(0);
+  expect(open(h)).toEqual([]);
+  expect(store.objects.has("tenants/a/HEAD")).toBe(true);
   await ok(h.api("a").query("a", "insert into t values (101)"));
   expect(await count(h, "a")).toBe(101);
   // A fresh host with an empty disk sees every write: they were all in the journal.
@@ -43,6 +46,14 @@ test("with a journal, a reopened tenant keeps its local copy and can still write
   await h.shutdown();
   await fresh.shutdown();
 }, 120_000);
+
+test("one-tenant hosts (MicroVMs) keep their tenant open", async () => {
+  const h = host({ PGLITE_DATA_DIR: mkdtempSync(join(tmpdir(), "idle-vm-")), PGLITE_MICROVM: "1" });
+  await ok(h.api("a").exec("a", "create table t(id int);"));
+  await h.closeIdle(0);
+  expect(open(h)).toEqual(["a"]);
+  await h.shutdown();
+}, 60_000);
 
 test("in-memory tenants without a journal are never closed", async () => {
   const h = host({ PGLITE_TENANT_IDLE_MS: "1" });

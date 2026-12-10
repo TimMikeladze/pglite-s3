@@ -69,6 +69,8 @@ interface Slot {
   last: number;
   /** Set while the slot is being closed: calls wait, then open a new slot. */
   closing: Promise<void> | null;
+  /** Closing or closed: replication timers are no longer scheduled. */
+  closed: boolean;
 }
 
 const ENGINE_METHODS = [
@@ -110,37 +112,55 @@ export class TenantHost {
     const tenantIdle = Number(env.PGLITE_TENANT_IDLE_MS ?? 60_000);
     // In memory without a journal, a closed tenant would be gone: keep those open.
     this.reopenable = !!env.PGLITE_DATA_DIR || !!(env.PGLITE_JOURNAL && this.journalStore);
-    if (tenantIdle > 0 && this.reopenable && !env.PGLITE_HOST_TENANT) {
+    if (tenantIdle > 0 && this.reopenable) {
       this.sweepTimer = setInterval(() => void this.closeIdle(tenantIdle), Math.min(tenantIdle, 10_000));
       this.sweepTimer.unref?.();
     }
   }
 
-  /** Close tenants idle for `ms`: Postgres shut down, commits durable, SQLite file closed. */
+  /**
+   * Close tenants idle for `ms`: ship a pending snapshot, shut Postgres down, make commits durable,
+   * close the SQLite file. A tenant whose journal append fails stays open.
+   */
   async closeIdle(ms: number) {
-    if (!this.reopenable) return;
-    const now = Date.now();
-    for (const [tenant, slot] of this.slots) {
-      if (slot.closing || slot.busy || slot.gate || slot.timer || now - slot.last < ms) continue;
+    // One tenant per host (MicroVM): it suspends with the tenant warm, and reopening would
+    // re-claim the tenant instead of letting a newer owner fence this host.
+    if (!this.reopenable || this.env.PGLITE_HOST_TENANT || this.env.PGLITE_MICROVM === "1") return;
+    const idle = (slot: Slot) => !slot.closing && !slot.busy && !slot.gate && Date.now() - slot.last >= ms;
+    for (const [tenant, slot] of [...this.slots]) {
+      if (!idle(slot)) continue;
+      // Ship what's pending now (a base snapshot takes several slices) rather than keep the
+      // tenant open until its timer. A request arriving in between stops this.
+      while (slot.timer && idle(slot)) {
+        clearTimeout(slot.timer);
+        slot.timer = null;
+        slot.busy++;
+        try {
+          await slot.engine.tick();
+        } catch (e) {
+          console.error(`[pglite-s3 ${tenant}] tick failed`, e);
+        } finally {
+          slot.busy--;
+        }
+      }
+      if (slot.timer || !idle(slot)) continue;
+      slot.closed = true;
       slot.closing = (async () => {
         try {
           await slot.engine.close();
         } catch (e) {
-          console.warn(`[pglite-s3 ${tenant}] close failed`, String(e));
+          console.warn(`[pglite-s3 ${tenant}] kept open: ${String(e)}`);
+          slot.closed = false;
+          return;
         }
+        // Closing checkpoints, which may have scheduled a ship on this engine.
+        if (slot.timer) clearTimeout(slot.timer);
+        slot.timer = null;
         slot.storage.db.close();
         this.slots.delete(tenant);
       })();
       await slot.closing;
-    }
-  }
-
-  /** The tenant's open slot, waiting out a close in progress. */
-  private async live(tenant: string): Promise<Slot> {
-    for (;;) {
-      const s = this.slot(tenant);
-      if (!s.closing) return s;
-      await s.closing;
+      slot.closing = null;
     }
   }
 
@@ -148,7 +168,7 @@ export class TenantHost {
     let s = this.slots.get(tenant);
     if (s) return s;
     const storage = bunSqliteStorage(this.env.PGLITE_DATA_DIR ? join(this.env.PGLITE_DATA_DIR, `${tenant}.sqlite`) : ":memory:");
-    const slot: Slot = { engine: undefined as unknown as TenantEngine, gate: null, timer: null, due: 0, storage, busy: 0, last: Date.now(), closing: null };
+    const slot: Slot = { engine: undefined as unknown as TenantEngine, gate: null, timer: null, due: 0, storage, busy: 0, last: Date.now(), closing: null, closed: false };
     slot.engine = new TenantEngine(
       {
         storage,
@@ -165,6 +185,7 @@ export class TenantHost {
           }
         },
         schedule: (ms) => {
+          if (slot.closed) return;
           const due = Date.now() + ms;
           if (slot.timer && slot.due <= due) return;
           if (slot.timer) clearTimeout(slot.timer);
@@ -203,7 +224,12 @@ export class TenantHost {
     const out: Record<string, unknown> = {};
     for (const m of ENGINE_METHODS) {
       out[m] = async (...args: unknown[]) => {
-        const slot = await this.live(tenant);
+        // Check and count in one synchronous step, so closeIdle can't pick the slot in between.
+        let slot = this.slot(tenant);
+        while (slot.closing) {
+          await slot.closing;
+          slot = this.slot(tenant);
+        }
         slot.busy++;
         try {
           while (slot.gate) await slot.gate;

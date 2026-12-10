@@ -33,6 +33,25 @@ ship_ms=${PGLITE_REPLICATION_DELAY_MS:-$([[ -n $journal ]] && echo 300000 || ech
 
 log() { printf '\n== %s\n' "$*"; }
 
+# Write the token through a 0600 file, so it never appears in a process listing.
+put_token() {
+  local f; f=$(umask 077; mktemp)
+  NAME="/$name/token" VALUE="$1" bun -e 'console.log(JSON.stringify({ Name: process.env.NAME, Value: process.env.VALUE, Type: "SecureString", Overwrite: true }))' > "$f"
+  aws ssm put-parameter --cli-input-json "file://$f" >/dev/null
+  rm -f "$f"
+}
+
+instance=$(aws ec2 describe-instances --filters Name=tag:Name,Values="$name" Name=instance-state-name,Values=pending,running,stopping,stopped \
+  --query 'Reservations[0].Instances[0].InstanceId' --output text)
+if [[ $instance != None ]]; then
+  # Type, spot and disk are fixed at launch: size the container for the instance that exists.
+  current=$(aws ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].InstanceType' --output text)
+  if [[ -n ${PGLITE_INSTANCE_TYPE:-} && $PGLITE_INSTANCE_TYPE != "$current" ]] || [[ -n ${PGLITE_SPOT:-}${PGLITE_DISK_GB:-} ]]; then
+    echo "note: $instance already exists ($current); PGLITE_INSTANCE_TYPE, PGLITE_SPOT and PGLITE_DISK_GB apply only to a new instance (terminate it first)"
+  fi
+  type=$current
+fi
+
 log "build $repo:$tag (arm64)"
 docker buildx build --platform linux/arm64 -t "$repo:$tag" --load .
 
@@ -72,10 +91,10 @@ fi
 log "token (SSM /$name/token)"
 generated=""
 if [[ -n ${PGLITE_TOKEN:-} ]]; then
-  aws ssm put-parameter --name "/$name/token" --type SecureString --value "$PGLITE_TOKEN" --overwrite >/dev/null
+  put_token "$PGLITE_TOKEN"
 elif ! aws ssm get-parameter --name "/$name/token" >/dev/null 2>&1; then
   generated=$(openssl rand -hex 32)
-  aws ssm put-parameter --name "/$name/token" --type SecureString --value "$generated" >/dev/null
+  put_token "$generated"
 fi
 
 log "push image"
@@ -90,13 +109,20 @@ if ! aws iam get-role --role-name "$role" >/dev/null 2>&1; then
   aws iam create-role --role-name "$role" --assume-role-policy-document \
     '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ec2.amazonaws.com"},"Action":"sts:AssumeRole"}]}' >/dev/null
 fi
-aws iam attach-role-policy --role-name "$role" --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
-aws iam attach-role-policy --role-name "$role" --policy-arn arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+# Scoped by hand instead of AmazonSSMManagedInstanceCore and AmazonEC2ContainerRegistryReadOnly,
+# which allow reading every SSM parameter and every ECR repository in the account. Both
+# containers can reach these credentials through the instance metadata service.
+for managed in AmazonSSMManagedInstanceCore AmazonEC2ContainerRegistryReadOnly; do
+  aws iam detach-role-policy --role-name "$role" --policy-arn "arn:aws:iam::aws:policy/$managed" 2>/dev/null || true
+done
 aws iam put-role-policy --role-name "$role" --policy-name pglite --policy-document "$(cat <<JSON
 {"Version":"2012-10-17","Statement":[
   {"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::$bucket/*"},
   {"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::$bucket"},
-  {"Effect":"Allow","Action":"ssm:GetParameter","Resource":"arn:aws:ssm:$region:$account:parameter/$name/*"}
+  {"Effect":"Allow","Action":"ssm:GetParameter","Resource":"arn:aws:ssm:$region:$account:parameter/$name/*"},
+  {"Effect":"Allow","Action":"ecr:GetAuthorizationToken","Resource":"*"},
+  {"Effect":"Allow","Action":["ecr:BatchGetImage","ecr:GetDownloadUrlForLayer","ecr:BatchCheckLayerAvailability"],"Resource":"arn:aws:ecr:$region:$account:repository/$name"},
+  {"Effect":"Allow","Action":["ssm:UpdateInstanceInformation","ssm:ListInstanceAssociations","ssm:DescribeAssociation","ssm:UpdateInstanceAssociationStatus","ssm:GetDocument","ssm:DescribeDocument","ssmmessages:CreateControlChannel","ssmmessages:CreateDataChannel","ssmmessages:OpenControlChannel","ssmmessages:OpenDataChannel","ec2messages:AcknowledgeMessage","ec2messages:DeleteMessage","ec2messages:FailMessage","ec2messages:GetEndpoint","ec2messages:GetMessages","ec2messages:SendReply"],"Resource":"*"}
 ]}
 JSON
 )"
@@ -143,9 +169,6 @@ up=$(base64 < deploy/aws/ec2/up.sh | tr -d '\n')
 env64=$(printf '%s\n' "$envfile" | base64 | tr -d '\n')
 install="mkdir -p /opt/pglite && echo $env64 | base64 -d > /opt/pglite/env && echo $up | base64 -d > /opt/pglite/up.sh && chmod +x /opt/pglite/up.sh && /opt/pglite/up.sh"
 
-instance=$(aws ec2 describe-instances --filters Name=tag:Name,Values="$name" Name=instance-state-name,Values=pending,running,stopping,stopped \
-  --query 'Reservations[0].Instances[0].InstanceId' --output text)
-
 if [[ $instance == None ]]; then
   log "launch $type"
   userdata=$(mktemp); trap 'rm -f "$userdata" "$userdata.err"' EXIT
@@ -182,12 +205,24 @@ else
     aws ec2 wait instance-running --instance-ids "$instance"
   fi
   aws ec2 associate-address --allocation-id "$alloc" --instance-id "$instance" >/dev/null
+  # After a start, the SSM agent needs a moment to register before it accepts commands.
+  for _ in $(seq 1 60); do
+    [[ $(aws ssm describe-instance-information --filters "Key=InstanceIds,Values=$instance" \
+      --query 'InstanceInformationList[0].PingStatus' --output text) == Online ]] && break
+    sleep 5
+  done
   cmd=$(aws ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript \
     --parameters "$(bun -e 'console.log(JSON.stringify({ commands: [process.argv[1]] }))' "$install")" \
     --query Command.CommandId --output text)
-  aws ssm wait command-executed --command-id "$cmd" --instance-id "$instance" || true
+  status=Pending
+  for _ in $(seq 1 120); do
+    status=$(aws ssm get-command-invocation --command-id "$cmd" --instance-id "$instance" --query Status --output text 2>/dev/null || echo Pending)
+    [[ $status == Pending || $status == InProgress || $status == Delayed ]] || break
+    sleep 5
+  done
   aws ssm get-command-invocation --command-id "$cmd" --instance-id "$instance" \
-    --query '[Status,StandardOutputContent,StandardErrorContent]' --output text
+    --query '[StandardOutputContent,StandardErrorContent]' --output text
+  [[ $status == Success ]] || { echo "redeploy failed on $instance: $status"; exit 1; }
 fi
 
 log "waiting for https://$host (first boot installs Docker and gets a certificate)"

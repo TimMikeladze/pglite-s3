@@ -97,7 +97,7 @@ docker build -t pglite-s3 .
 docker run -p 8080:8080 -e PGLITE_TOKEN=dev-token -v pglite-data:/data pglite-s3
 ```
 
-Then:
+Then, on 8787 for `wrangler dev` or 8080 for the Bun host and Docker:
 
 ```bash
 curl -X POST localhost:8787/v1/tenants/acme/query \
@@ -170,7 +170,7 @@ Tigris bucket for the journal. You pay for the Machine only while it runs ($3.69
 | `PGLITE_HOST_TENANT` | — | Serve one tenant only (set by the router per MicroVM) |
 | `PGLITE_IDLE_EXIT_MS` | — | Exit when idle; the router starts a new host on the next request |
 | `S3_VIRTUAL_HOSTED` | on for `*.tigris.dev` | `1`: bucket as a subdomain, `0`: as a path. Without `S3_ENDPOINT`, `AWS_ENDPOINT_URL_S3` and `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` are used (what `fly storage create` sets) |
-| `PGLITE_TENANT_IDLE_MS` | `60000` | Close a tenant's Postgres after this long without requests (`0`: never). Needs `PGLITE_DATA_DIR` or a journal to reopen from; in-memory tenants without one stay open |
+| `PGLITE_TENANT_IDLE_MS` | `60000` | Close a tenant's Postgres after this long without requests (`0`: never). Ships pending changes first. Needs `PGLITE_DATA_DIR` or a journal to reopen from; in-memory tenants without one, and one-tenant hosts (MicroVMs), stay open |
 
 ## Using it from Vercel
 
