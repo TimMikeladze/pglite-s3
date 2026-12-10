@@ -199,6 +199,7 @@ export class MemoryStore implements BlobStore {
 
   /** Emulates S3 Express One Zone appends (WriteOffsetBytes). Enabled with `appendable`. */
   appendable = false;
+  private appendBufs = new Map<string, Uint8Array>();
   get append() {
     if (!this.appendable) return undefined;
     return async (key: string, offset: number, body: Uint8Array) => {
@@ -206,10 +207,16 @@ export class MemoryStore implements BlobStore {
       this.hook?.("put", key);
       const cur = this.objects.get(key);
       if ((cur?.body.length ?? 0) !== offset || (!cur && offset !== 0)) return false;
-      const next = new Uint8Array(offset + body.length);
-      if (cur) next.set(cur.body);
-      next.set(body, offset);
-      this.objects.set(key, { body: next, etag: `"${++this.n}"`, lastModified: Date.now() });
+      // Grow a backing buffer geometrically: appends stay O(appended bytes), like the real thing.
+      let buf = this.appendBufs.get(key);
+      if (!buf || buf.buffer !== cur?.body.buffer || buf.length < offset + body.length) {
+        const grown = new Uint8Array(Math.max(1024, (offset + body.length) * 2));
+        if (cur) grown.set(cur.body);
+        buf = grown;
+        this.appendBufs.set(key, buf);
+      }
+      buf.set(body, offset);
+      this.objects.set(key, { body: buf.subarray(0, offset + body.length), etag: `"${++this.n}"`, lastModified: Date.now() });
       return true;
     };
   }

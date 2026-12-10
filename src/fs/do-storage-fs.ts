@@ -175,6 +175,8 @@ export class DOStorageFS extends BaseFilesystem {
   private jChunks = new Set<number>();
   private jNodes = new Set<string>();
   private jLocs = new Set<number>();
+  /** WAL was written since the last takeJournal(): a commit may be waiting to become durable. */
+  private jWal = false;
   /** Stored chunk format: 1 = raw (legacy), 2 = tagged (raw or compressed). */
   private fmt = 2;
   stats = { flushes: 0, chunkReads: 0, chunkWrites: 0, cacheHits: 0 };
@@ -438,6 +440,17 @@ export class DOStorageFS extends BaseFilesystem {
   }
 
   /**
+   * Does acknowledging the current request need a journal append? Only if WAL was written: every
+   * commit writes WAL, and WAL is what makes it recoverable. Other changes (pages written back
+   * after reads set hint bits, checkpoints) can wait for the next append, which takes everything
+   * pending, so the journal always holds a consistent state.
+   */
+  get journalNeedsAppend() {
+    this.flush();
+    return this.jWal;
+  }
+
+  /**
    * Everything that changed since the last call, as current state (chunk rows, node rows or their
    * deletion, moved remote locations), or null. Call right after flush(): the record then makes
    * the flushed state durable once it is in the journal. Applying records in order on top of an
@@ -476,6 +489,7 @@ export class DOStorageFS extends BaseFilesystem {
     this.jChunks.clear();
     this.jNodes.clear();
     this.jLocs.clear();
+    this.jWal = false;
     return { ver: this.ver, fmt: this.fmt, nextFid: this.nextFid, chunks, nodes, deleted, locs };
   }
 
@@ -863,7 +877,10 @@ export class DOStorageFS extends BaseFilesystem {
            ON CONFLICT(fid, idx) DO UPDATE SET ver=excluded.ver, data=excluded.data`,
           e.fid, e.idx, this.ver, isZero(e.data, len) ? EMPTY : this.encode(e.data.subarray(0, len)),
         );
-        if (this.journaling) this.jChunks.add(ckey(e.fid, e.idx));
+        if (this.journaling) {
+          this.jChunks.add(ckey(e.fid, e.idx));
+          if (n.path.startsWith("/pg_wal/")) this.jWal = true;
+        }
         e.dirty = false;
         this.stats.chunkWrites++;
         this.noteChange();

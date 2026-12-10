@@ -281,8 +281,11 @@ export class TenantEngine {
    * Make everything flushed so far durable in the journal (group commit: concurrent callers
    * share appends). Without a journal, local storage is durable and this is a no-op.
    */
-  private durable(): Promise<void> {
+  private durable(o: { force?: boolean } = {}): Promise<void> {
     if (!this.journal || !this.fs) return Promise.resolve();
+    // Nothing a client could have been told is committed (no WAL written, no failed append
+    // waiting): skip the round trip. Read-only requests usually end here.
+    if (!o.force && !this.jBacklog.length && !this.jBusy && !this.fs.journalNeedsAppend) return Promise.resolve();
     if (this.jBusy) {
       this.jAgain ??= this.jBusy
         .catch(() => {})
@@ -350,7 +353,7 @@ export class TenantEngine {
           const pg = r.pg!;
           this.bootMs = Date.now() - t0;
           // initdb or crash recovery wrote files: make them durable before serving.
-          await this.durable();
+          await this.durable({ force: true });
           if (!this.fs!.getMeta("pg_ready")) this.fs!.putMeta("pg_ready", 1);
           this.pg = pg;
           return pg;
@@ -387,7 +390,7 @@ export class TenantEngine {
     this.pgReady = undefined;
     if (pg) await pg.close().catch((e) => console.warn("[pglite-s3] close failed", String(e)));
     this.fs?.releaseInstance();
-    await this.durable().catch((e) => console.warn("[pglite-s3] journal append after close failed", String(e)));
+    await this.durable({ force: true }).catch((e) => console.warn("[pglite-s3] journal append after close failed", String(e)));
   }
 
   /**
