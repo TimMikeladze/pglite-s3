@@ -20,16 +20,20 @@ Vercel / any app ──HTTP──▶ Worker (auth, routing) ──RPC──▶ D
 - **Large databases.** PGDATA is stored as 64KB chunks in the object's SQLite storage and paged through a
   16MB cache, so the WASM heap stays around 40MB regardless of database size (tested: 500MB database →
   38MB heap; idle index lookups ~20ms, full scan of 1.8M rows ~1.8s in local workerd). Chunks are
-  zstd-compressed at rest (~4× on typical row data, no measurable query cost), so the 10GB Durable
-  Object limit holds roughly 40GB of that kind of data. See `STORAGE-EXPERIMENTS.md`.
+  zstd-compressed at rest (~4× on typical row data, no measurable query cost).
+- **Past 10GB.** With a bucket configured, R2/S3 holds every chunk and the Durable Object holds only the
+  working set. Past a local watermark (8GB by default) the coldest data is dropped locally; a read that
+  needs it fails inside Postgres, the chunks are fetched with range requests, and the statement runs
+  again. The size of a tenant is bounded by the bucket, not by the 10GB Durable Object limit.
 - **Durable commits.** A query's response is released only after its writes are persisted to Durable Object
   storage (all dirty chunks are flushed in one transaction, so storage always holds a crash-consistent image).
 - **Continuous backup to R2/S3.** Changes ship ~2s after commit as compressed, immutable packs; periodic base
   snapshots compact the chain. If an object's local storage is lost, the next request restores it from the
   bucket automatically (tested: wipe → restore → identical checksum).
 - **Branching.** Fork any tenant, now or at any version still in its history, in a few object writes
-  regardless of size: the fork points at the parent's packs instead of copying them. Use it for preview
-  environments, risky migrations, or recovering from a bad write.
+  regardless of size: the fork points at the parent's packs instead of copying them, and its first query
+  pulls only the data it reads. Use it for preview environments, risky migrations, or recovering from a
+  bad write.
 - **Fencing.** HEAD is written with conditional writes (`If-Match`). A new owner bumps the epoch; a stale or
   zombie writer can never commit, and its objects are namespaced so it cannot overwrite live data.
 - **Stock PGlite, no fork.** A build step precompiles every WASM blob PGlite would compile at runtime (Workers
@@ -65,6 +69,10 @@ Pick extensions at build time to trim the bundle:
 | `PGLITE_CACHE_MB` | `16` | Chunk cache |
 | `PGLITE_COMPRESSION` | `zstd` | Chunk compression at rest: `zstd` or `none`. Safe to change any time; each chunk records its encoding |
 | `PGLITE_POSTGRESQL_CONF` | — | Extra `postgresql.conf` lines, comma-separated |
+| `PGLITE_TIERING` | on with zstd | `on`/`off`. Range-readable packs + location indexes: lazy restores and forks, eviction past the watermark. Default follows compression (tiered packs skip gzip, so uncompressed chunks would ship ~8× larger) |
+| `PGLITE_LOCAL_MAX_MB` | `8192` | Local storage high watermark; eviction brings it down to 75%. Keep it under the 10GB Durable Object limit |
+| `PGLITE_LAZY_RESTORE` | `on` | Restore from location indexes and fetch data on first read. `off` downloads everything up front |
+| `PGLITE_PREFETCH` | `off` | After a lazy restore or fork, keep pulling data in the background while idle and under half the watermark |
 
 Without a bucket configured, databases live only in Durable Object storage (still durable, no off-site copy).
 
@@ -116,15 +124,17 @@ Two kinds of token:
 | `POST /v1/tenants/:t/exec` | `{ sql }` (multi-statement) | `QueryResult[]` |
 | `POST /v1/tenants/:t/transaction` | `{ statements: [{ sql, params? }], rowMode? }` | `QueryResult[]` |
 | `GET /v1/tenants/:t/status` | | sizes, heap, cache stats, replication state |
-| `POST /v1/tenants/:t/replicate` | `{ base? }` | ship now (optionally a full base) |
+| `POST /v1/tenants/:t/replicate` | `{ base?, detach? }` | ship now; `base` takes a new base snapshot, `detach` also copies data still owned by the parent (forks) |
+| `POST /v1/tenants/:t/evict` | `{ bytes? }` | drop cold data locally now (default: all that is eligible); the server also does this on its own |
 | `POST /v1/tenants/:t/gc` | `{ minAgeMs? }` | delete unreferenced objects |
 | `POST /v1/tenants/:t/reset-from-remote` | | discard local state, restore from bucket |
 | `POST /v1/tenants/:t/destroy` | `{ confirm: "<tenant>" }` | delete the tenant locally and in the bucket (409 while forks depend on it) |
 | `POST /v1/tenants/:t/fork` | `{ to, at? }` | `{ tenant, from, version }`; 409 if `to` exists |
 | `GET /v1/tenants/:t/history` | | versions you can fork from, and live forks |
 
-Errors: `{ error: { message, code?, detail?, hint?, position?, fenced? } }` — 400 SQL error, 401, 404,
-409 fenced, 500.
+Errors: `{ error: { message, code?, detail?, hint?, position?, fenced?, retryable? } }` — 400 SQL error,
+401, 404, 409 fenced, 503 `retryable` (an `exec` with its own `BEGIN`/`COMMIT` hit cold data; the data is
+now local, send it again), 500.
 
 Other Workers can skip HTTP and call the Durable Object over RPC: `tenantStub(env, id).query(id, sql, params)`.
 
@@ -136,6 +146,29 @@ data)` with 64KB chunks keyed by a stable file id (renames are free; truncation 
 tombstones so restores can't resurrect data). All-zero chunks are stored empty. Writes go to an LRU cache and
 are flushed in a single transaction after each query (and mid-query past 8MB dirty), which keeps on-disk state
 crash-consistent and preserves Postgres's WAL-before-data ordering.
+
+**Tiering** (`src/tiering/fetcher.ts`, location tables in the filesystem). Packs are written uncompressed
+(the chunks inside are already zstd), so each chunk is a byte range, and every commit uploads a location
+index: chunk → pack, offset, length. Locally, `fs_loc` records where every committed chunk lives.
+
+- *Eviction.* Past `PGLITE_LOCAL_MAX_MB`, after a commit, Postgres is shut down (its shared buffers could
+  otherwise write back a page into a chunk we dropped) and the coldest 4MB windows of committed chunks are
+  deleted locally, down to 75%. Only data files of user relations of 1MB or more are eligible, never a
+  file's last chunk (relations grow into it), never anything not yet in the bucket.
+- *Faults.* Reading a chunk that is only remote fails with `EIO`; Postgres reports `could not read block`,
+  the statement aborts cleanly, the Durable Object fetches the chunk plus readahead (16 chunks, doubling on
+  sequential faults up to 16MB; small files whole) with coalesced range GETs, and runs the statement
+  again. Postgres has no way to wait on I/O from WASM here (JSPI can't cross PGlite's setjmp trampolines),
+  so retrying is the mechanism. A cold full scan converges in a handful of rounds.
+- *Never fails where Postgres can't take it.* Truncation runs inside a critical section in Postgres, so
+  truncating a file with remote chunks moves their locations instead of reading them. Whole-chunk
+  overwrites never read.
+- *Bases by reference.* A new base lists the packs that already hold unchanged chunks instead of
+  uploading them again, so taking a base of a 40GB tenant costs an index, not 40GB. Packs that are mostly
+  garbage get their live local chunks re-shipped so they can be deleted.
+- *Lazy restore.* An empty object downloads the indexes and the file table, fetches the small non-relation
+  files Postgres needs to boot, and starts. Crash recovery may read cold pages; boot faults are fetched
+  (whole file, bounded) and boot is retried.
 
 **Robustness details.** Open file handles follow renames and writes to unlinked files are discarded (no
 orphaned chunks). A first `initdb` that was interrupted is detected and redone. If the bucket is unreachable
@@ -153,15 +186,17 @@ const before = await main.fork("acme-before-import", { at: versions[3].hi });
 ```
 
 A fork is a new HEAD under its own prefix that lists the parent's base and delta packs up to the chosen
-version. Nothing is copied; the fork's Durable Object restores from those packs on its first query and
-writes its own changes under its own prefix. To keep the shared packs alive, the fork writes a pin into
-every database it borrows from (`<parent>/pins/<fork>.json`, grandparents included for a fork of a fork),
-and every deletion path honors pins. A fork detaches on its first full snapshot (`detach()`, or automatically
-when its deltas outgrow the base), which drops its pins. Pins whose fork no longer needs them (it detached or
-was destroyed, but cleanup failed; or it died while being created) are pruned automatically, so a failed
-cleanup never blocks garbage collection or destroy for good.
+version. Nothing is copied; the fork's Durable Object restores lazily from the location indexes on its first
+query and writes its own changes under its own prefix. To keep the shared packs alive, the fork writes a pin
+into every database it borrows from (`<parent>/pins/<fork>.json`, grandparents included for a fork of a
+fork), and every deletion path honors pins. The fork's own bases keep referring to parent data it never
+rewrote, so pins stay (narrowed to what is still referenced) until `detach()`, which copies the parent-owned
+packs under the fork's prefix and drops the pins. Pins whose fork no longer needs them (it detached or was
+destroyed, but cleanup failed; or it died while being created) are pruned automatically, so a failed cleanup
+never blocks garbage collection or destroy for good.
 
-Forking "now" waits only for writes acknowledged before the call, so it finishes under constant write load.
+Forking "now" checkpoints, then waits only for writes acknowledged before the call, so it finishes under
+constant write load and the fork starts with almost no crash recovery to run.
 Forking a cold tenant, or at an earlier version, reads HEAD only and does not load the database. Destroying a fork releases its
 pins; destroying a tenant that still has forks is refused.
 
@@ -178,10 +213,13 @@ a consistent image even though it streams out over many alarms. Layout per tenan
 <prefix>/<tenant>/b/<hi>-<writer>/*.pack   base snapshot
 <prefix>/<tenant>/d/<hi>-<writer>/*.pack   deltas
 <prefix>/<tenant>/n/<hi>-<writer>.json.gz  node table
+<prefix>/<tenant>/i/<hi>-<writer>.idx      location index of the cut (tiering)
+<prefix>/<tenant>/c/<hi>-<writer>/*.pack   packs copied from the parent when a fork detaches
 ```
 
-Restore = base + deltas keeping the highest version per chunk (order-independent, so packs download in
-parallel) + newest node table, then Postgres crash recovery. The node table is re-uploaded only when file
+Restore = the indexes of base + deltas, keeping the highest version per chunk (order-independent, so they
+download in parallel) + newest node table, then Postgres crash recovery; chunk data follows on demand (or
+up front with `PGLITE_LAZY_RESTORE=off`). Chains written without tiering restore from whole packs. The node table is re-uploaded only when file
 structure changes, not on every delta. A new base is taken when deltas outgrow the base; superseded objects are deleted after commit.
 
 **Workers compatibility** (`build/build-wasm.mjs`, `src/wasm/shim.ts`). Emscripten builds tiny thunk
@@ -192,17 +230,25 @@ PGlite's filesystem during startup. `pglite.wasm`'s imported memory minimum is p
 ## Limits and caveats
 
 - One writer per tenant (by design: the Durable Object). Many tenants scale out independently.
-- 10GB of *compressed* data per tenant (the Durable Object limit). Typical row data compresses ~4×;
-  vectors and already-compressed blobs barely compress. Going past it needs tiering to R2, which is
-  designed and proven feasible but not built (`STORAGE-EXPERIMENTS.md`).
+- Without a bucket (or with `PGLITE_TIERING=off`), a tenant holds at most 10GB of *compressed* data (the
+  Durable Object limit; typical row data compresses ~4×, vectors barely).
+- With tiering, the working set must fit the watermark. A query whose cold data is large pays network
+  fetches: a point lookup on cold data adds roughly one or two R2 round trips per faulting page, and a
+  cold scan retries a handful of times while readahead widens. Every fetch is an R2 class B operation.
+- Eviction shuts Postgres down; the next request boots it again (~1–2s). With an 8GB watermark and
+  eviction down to 6GB, that happens once per ~2GB of new local data.
+- An `exec` that contains its own `BEGIN`/`COMMIT` is not replayed after a fault (replaying could apply its
+  committed part twice); it returns 503 `retryable` instead. Single statements, `exec` without transaction
+  control, and `transaction([...])` retry by themselves.
 - No interactive transactions over HTTP (Drizzle's `pg-proxy` has none either); use `transaction([...])`.
 - A Durable Object does not serve requests while an alarm runs, so replication runs in short slices; while a
   large base snapshot ships, queries can wait up to ~one slice (~0.3–1s locally). Writes are slower while a
   cut is open because overwritten chunks are copied aside.
 - Replication lag is ~2s by default. Losing Durable Object storage *and* the last second of changes is the
   worst case; committed data is durable in Durable Object storage before the response is sent.
-- Restore time grows with database size (500MB-class databases: seconds to tens of seconds). That
-  includes a fork's first query, which restores the shared data into the new object.
+- Lazy restore and fork time grows with the number of chunks (the indexes: ~28 bytes per 64KB chunk), not
+  with data size; the data then arrives on first read. Chains written without tiering restore eagerly
+  (500MB-class databases: seconds to tens of seconds).
 - Point-in-time history only reaches back to the last full snapshot.
 - Cold boot ~1–2s per tenant (WASM instantiate + Postgres startup); objects stay warm between requests.
 - Verified in local workerd (wrangler dev), Bun, and against an S3 emulator (moto). Not yet verified on a
@@ -212,6 +258,7 @@ PGlite's filesystem during startup. `pglite.wasm`'s imported memory minimum is p
 
 ```bash
 bun test test/fs-model.test.ts test/fs.test.ts test/replication.test.ts   # unit + PGlite integration
+bun test test/tiering.test.ts                                              # eviction, faults, lazy restore/fork, detach
 moto_server -p 5055 & bun test test/s3.test.ts                            # S3 path (skips if no emulator)
 npm run dev & bun test test/e2e-client.test.ts                            # full stack in workerd (skips if not running)
 ```

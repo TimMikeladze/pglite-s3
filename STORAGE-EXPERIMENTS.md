@@ -61,25 +61,41 @@ queries benefit from earlier fetches, like a warming tenant):
 Each retry costs a round trip plus re-running the statement, so fetch big: a window on the first
 miss in a file, the whole file once misses look sequential.
 
-### Design to build
+### Built
 
-1. **Chunk location index.** When shipping, record `(fid, idx, ver) → (pack key, offset, length)`
-   in a local table. With compression at rest, packs are no longer gzipped as a whole, so any
-   chunk is fetchable with a range GET.
-2. **Eviction.** When local storage passes a threshold (say 8 GB), evict least-recently-used
-   chunks that are already committed to the bucket at their current version, skipping catalogs
-   (relfilenode < 16384), WAL, `pg_xact` and anything in shared buffers (`pg_buffercache`).
-3. **Miss handling.** In `query`/`transaction`, on an error with recorded misses: fetch (window
-   or whole file, in parallel range GETs), install, retry. `transaction` batches are retried
-   whole. Multi-statement `exec` is retried only when it has no explicit transaction control.
-4. **Lazy restore and forks.** Restore and fork download HEAD plus the location index, not the
-   data: a fork's first query becomes cheap, and many forks of a large tenant stop costing a full
-   local copy each.
+Tiering is implemented (`src/tiering/fetcher.ts`, the `fs_loc` tables in `src/fs/do-storage-fs.ts`,
+indexes and bases by reference in `src/replication/replicator.ts`). Where it ended up differing
+from the design above:
 
-Expected result: R2 holds the database (no practical limit); Durable Object storage holds the
-working set (up to ~40 GB of compressible data); cold data costs about one R2 round trip per
-relation touched, then runs at local speed.
+- **Postgres is closed before eviction** instead of consulting `pg_buffercache` (not bundled).
+  Shared buffers can write a page back without reading it first; after a restart every page access
+  goes through a read, which can fault and retry safely. Closing checkpoints, so eviction ships
+  that checkpoint first: only chunks whose current version is in the bucket can go.
+- **The last chunk of a file is never evicted.** Relations grow by writing into it without reading.
+- **Truncation never faults.** Postgres truncates relations inside a critical section, where an
+  I/O error is a PANIC. Truncating a file whose kept chunks are remote moves their locations to the
+  new file id (shipped with the next commit's index) instead of reading them.
+- **Whole-chunk writes never read**, so they never fault either.
+- **Bases refer to existing packs.** With locations known, a base only uploads chunks that changed
+  since they were shipped and lists the rest by pack. Packs under 50% live get their local chunks
+  re-shipped, so garbage does not pin them forever.
+- **Forks keep pins until they detach.** A fork's base still refers to parent packs it never
+  rewrote, so the pin stays, narrowed to what is referenced. `detach` copies those packs.
+- **Boot faults.** A lazy restore leaves crash recovery reading cold pages. Replay stops at the
+  first unreadable page, so each boot attempt finds one fault; boot fetches that whole file
+  (bounded at 64MB) and retries. Forks checkpoint first, so they have almost nothing to replay.
+- **A failing boot must not throw out of `blockConcurrencyWhile`**: Cloudflare resets the object
+  when its callback throws, which turned every faulting boot into a reset loop. Found in workerd,
+  not reproducible in Bun.
+- **Tiering defaults to on only with zstd.** Tiered packs are not gzipped (ranges must be
+  readable); with raw chunks that would ship ~8× more bytes.
 
-Risks: write paths that touch an evicted chunk outside a statement (buffer eviction, end-of-
-session checkpoint) surface as retryable errors rather than failing silently; eviction must
-never pick chunks that are not yet in the bucket.
+Tested in Bun (`test/tiering.test.ts`: evict → fault → write cold data → restore lazy and eager;
+lazy restore downloads <10% of the bucket; bases by reference reuse packs; garbage packs dropped;
+truncation of remote chunks; boot faults; lazy forks, narrowed pins, detach, parent deleted
+afterwards; point-in-time fork of an indexed chain), against moto (range reads, evict and fault
+back in from S3), and in workerd with local R2 (`test/e2e-client.test.ts`: evict over HTTP, fault
+back in, lazy fork, detach, destroy the parent, cold reset of the child).
+
+Not yet measured: latency against real R2 (local R2 has no network), and behaviour under the real
+128MB isolate limit with several failed boots in a row.

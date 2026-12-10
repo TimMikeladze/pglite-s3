@@ -95,8 +95,12 @@ export interface RemoteLoc {
 export type { IndexRows } from "../replication/pack";
 import type { IndexRows } from "../replication/pack";
 
-/** Files whose chunks may be evicted: main-fork segments of relations, at least 1MB. */
-const EVICTABLE_PATH = /\/base\/\d+\/\d+(\.\d+)?$/;
+/**
+ * Files whose chunks may be evicted: main-fork segments of user relations (relfilenode >= 16384;
+ * system catalogs below that are read at every boot), at least 1MB.
+ */
+const EVICTABLE_PATH = /\/base\/\d+\/(\d+)(\.\d+)?$/;
+const FIRST_USER_RELFILENODE = 16384;
 const MIN_EVICT_FILE = 1 << 20;
 const WINDOW_SHIFT = 6; // LRU granularity: 64 chunks = 4MB
 
@@ -576,7 +580,9 @@ export class DOStorageFS extends BaseFilesystem {
   }
 
   private evictable(n: FsNode) {
-    return n.fid > 0 && n.size >= MIN_EVICT_FILE && EVICTABLE_PATH.test(n.path);
+    if (n.fid === 0 || n.size < MIN_EVICT_FILE) return false;
+    const m = EVICTABLE_PATH.exec(n.path);
+    return !!m && Number(m[1]) >= FIRST_USER_RELFILENODE;
   }
 
   /**

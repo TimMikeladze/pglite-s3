@@ -63,8 +63,11 @@ export interface PgliteEnv {
 }
 
 const MB = 2 ** 20;
-/** Multi-statement SQL that controls transactions cannot be re-run blindly after a fault. */
-const TX_CONTROL = /\b(begin|commit|end|rollback|abort|savepoint|release|prepare\s+transaction|start\s+transaction)\b/i;
+/**
+ * Multi-statement SQL that controls transactions cannot be re-run blindly after a fault. Matches
+ * statements that start with a transaction keyword (not CASE ... END inside an expression).
+ */
+const TX_CONTROL = /(^|;)\s*(begin|commit|end|rollback|abort|savepoint|release|prepare\s+transaction|start\s+transaction)\b/i;
 
 class RetryableError extends Error {
   retryable = true;
