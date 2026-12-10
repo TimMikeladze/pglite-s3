@@ -53,8 +53,38 @@ npx wrangler secret put PGLITE_TOKEN
 npx wrangler deploy
 ```
 
-Requires Workers Paid (bundle is ~7.3MB gzipped; free plan limit is 3MB). Local dev: `npm run dev`
-(uses `example/.dev.vars`, token `dev-token`).
+Requires Workers Paid (bundle is ~7.3MB gzipped; free plan limit is 3MB).
+
+### Running locally
+
+In workerd (same runtime as the deploy, Durable Objects and R2 emulated under `example/.wrangler/`):
+
+```bash
+bun install
+cp example/.dev.vars.example example/.dev.vars   # PGLITE_TOKEN=dev-token
+bun run dev                                      # build:wasm, then wrangler dev on :8787
+```
+
+Pass a port if 8787 is taken: `bun run build:wasm && cd example && bunx wrangler dev --port 8790`.
+
+Or as a plain Bun process (the AWS host), no Cloudflare tooling:
+
+```bash
+bun run build:wasm
+PORT=8080 PGLITE_TOKEN=dev-token PGLITE_DATA_DIR=./.data bun src/node/main.ts host
+```
+
+Without `PGLITE_DATA_DIR` tenants live in memory and are gone on exit. Add the `S3_*` vars to
+replicate to a bucket ([RustFS](https://github.com/rustfs/rustfs) works locally).
+
+Then:
+
+```bash
+curl -X POST localhost:8787/v1/tenants/acme/query \
+  -H 'authorization: Bearer dev-token' -H 'content-type: application/json' \
+  -d '{"sql":"select 1 as one"}'
+# {"rows":[{"one":1}],"fields":[{"name":"one","dataTypeID":23}],"affectedRows":0}
+```
 
 Pick extensions at build time to trim the bundle:
 `node build/build-wasm.mjs --extensions=vector,pg_trgm` (pgcrypto works too but adds ~1MB).
