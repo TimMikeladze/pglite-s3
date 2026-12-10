@@ -166,7 +166,19 @@ export class Router {
       }
       if (attempt >= 1) return res ?? Response.json({ error: { message: "tenant host unavailable" } }, { status: 503 });
       this.cache.delete(tenant);
-      owner = await this.owner(tenant, owner.ref);
+      // Unreachable or misrouted: replace it if the registry still names it. Fenced: another
+      // host owns the tenant now; follow the registry (it may take a moment to be updated).
+      if (res && res.status === 409) {
+        let next = await this.owner(tenant);
+        for (let i = 0; i < 20 && next.ref.id === owner.ref.id; i++) {
+          await new Promise((r) => setTimeout(r, 250));
+          this.cache.delete(tenant);
+          next = await this.owner(tenant);
+        }
+        owner = next.ref.id === owner.ref.id ? await this.owner(tenant, owner.ref) : next;
+      } else {
+        owner = await this.owner(tenant, owner.ref);
+      }
     }
   };
 

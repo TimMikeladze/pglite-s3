@@ -192,3 +192,15 @@ test("node table is not re-uploaded when only data changed", async () => {
   const r = await restoreInto(store, "t/nodes");
   expect((await r.pg.query<{ v: string }>(`select v from t where id = 1`)).rows[0].v).toBe("z");
 }, 300_000);
+
+test("concurrent step() calls are serialized (explicit replicate during a background tick)", async () => {
+  const store = new MemoryStore();
+  const { fs, pg } = await boot();
+  const rep = new Replicator(fs, store, { prefix: "t/conc", packBytes: 64 * 1024 });
+  await pg.exec(`create table t(id int primary key, v text); insert into t select g, md5(g::text) from generate_series(1, 3000) g;`);
+  const results = await Promise.all([rep.step({ budgetMs: 60_000 }), rep.step({ budgetMs: 60_000, forceBase: true }), rep.step({ budgetMs: 60_000 })]);
+  expect(results.every((r) => typeof r.more === "boolean")).toBe(true);
+  await drain(rep);
+  const r = await restoreInto(store, "t/conc");
+  expect(await checksum(r.pg)).toEqual(await checksum(pg));
+}, 300_000);

@@ -125,3 +125,21 @@ test.skipIf(!up)("unauthenticated requests never start a host", async () => {
   expect(r.status).toBe(401);
   expect(router.stats.spawned).toBe(0);
 });
+
+test.skipIf(!up)("two routers race to start a host: the registered one wins even if the loser sealed last", async () => {
+  const { store, spawner, client } = await setup();
+  const t = client.tenant("race");
+  await t.exec(`create table t(id int primary key, v text); insert into t values (1, 'one');`);
+  const winner = await owner(store, "race");
+  // A losing router's host: it recovers the tenant (sealing the journal after the winner) and
+  // is then stopped without ever being registered.
+  const loser = await spawner.spawn("race");
+  await fetch(`${loser.endpoint}/v1/tenants/race/query`, {
+    method: "POST", headers: { authorization: "Bearer tok", "content-type": "application/json" }, body: JSON.stringify({ sql: "select 1" }),
+  });
+  await spawner.stop(loser);
+  // The winner is fenced by that seal, but it is still the registered owner: it reclaims.
+  await t.query(`insert into t values (2, 'two')`);
+  expect((await t.query<{ v: string }>(`select string_agg(v, ',' order by id) v from t`)).rows[0].v).toBe("one,two");
+  expect((await owner(store, "race")).id).toBe(winner.id);
+}, 300_000);

@@ -36,6 +36,9 @@ Vercel / any app ──HTTP──▶ Worker (auth, routing) ──RPC──▶ D
   bad write.
 - **Fencing.** HEAD is written with conditional writes (`If-Match`). A new owner bumps the epoch; a stale or
   zombie writer can never commit, and its objects are namespaced so it cannot overwrite live data.
+- **Cloudflare or AWS.** On Cloudflare each tenant is a Durable Object. On AWS each tenant gets a
+  Lambda MicroVM (or shares a Bun process on ECS/EC2); commits are durable in an S3 Express One Zone
+  journal before they are acknowledged, so hosts need no durable disk. Same API, same client.
 - **Stock PGlite, no fork.** A build step precompiles every WASM blob PGlite would compile at runtime (Workers
   forbid that) and lowers the 128MB memory floor baked into `pglite.wasm` to 32MB.
 
@@ -75,6 +78,35 @@ Pick extensions at build time to trim the bundle:
 | `PGLITE_PREFETCH` | `off` | After a lazy restore or fork, keep pulling data in the background while idle and under half the watermark |
 
 Without a bucket configured, databases live only in Durable Object storage (still durable, no off-site copy).
+
+## Running on AWS
+
+The tenant logic lives in a runtime-neutral engine (`src/engine/tenant-engine.ts`); the Durable
+Object and a Bun host (`src/node/`) are thin adapters around it. What AWS lacks is a disk that is
+durable *and* attached to exactly one instance, so the AWS host adds a **commit journal**: after
+each flush, the changes are appended to `<prefix>/<tenant>/j/` in S3 before the response goes out.
+
+- *Append mode* (S3 Express One Zone): records are appended with `WriteOffsetBytes`, which only
+  succeeds when the offset equals the object's size, a compare-and-swap. A new host reads the
+  log to its end and appends a seal; any older host's next append fails, so it can never
+  acknowledge another write. *Objects mode* does the same on any S3 with one object per record
+  and `If-None-Match`.
+- Concurrent requests share appends (group commit). Snapshots still ship in the background; the
+  journal is trimmed behind them. Recovery is: lazy restore of the last snapshot, replay of the
+  journal tail, seal.
+- A **router** (`bun src/node/main.ts router`) keeps a tenant → host registry in S3 and starts one
+  host per tenant on demand: a Lambda MicroVM on AWS (idle VMs suspend and cost storage only), or
+  a local process. Dead, expired (MicroVMs live 8 hours) or fenced hosts are replaced.
+
+Setup, IAM and the MicroVM image: `deploy/aws/README.md`.
+
+| Var (host) | Default | |
+|---|---|---|
+| `PGLITE_JOURNAL` | — | `append` (S3 Express One Zone) or `objects` (any S3). Unset: local storage must be durable |
+| `S3_BUCKET` / `S3_JOURNAL_BUCKET` | — | Snapshots bucket / journal bucket (defaults to the first). With `S3_ENDPOINT`, any S3-compatible API |
+| `PGLITE_DATA_DIR` | in memory | Local SQLite files. Optional with a journal |
+| `PGLITE_HOST_TENANT` | — | Serve one tenant only (set by the router per MicroVM) |
+| `PGLITE_IDLE_EXIT_MS` | — | Exit when idle; the router starts a new host on the next request |
 
 ## Using it from Vercel
 
@@ -251,6 +283,10 @@ PGlite's filesystem during startup. `pglite.wasm`'s imported memory minimum is p
   (500MB-class databases: seconds to tens of seconds).
 - Point-in-time history only reaches back to the last full snapshot.
 - Cold boot ~1–2s per tenant (WASM instantiate + Postgres startup); objects stay warm between requests.
+- AWS: the journal, host and router are tested with real host processes against an S3
+  emulator; S3 Express appends are tested against an emulation of their semantics, and the
+  MicroVM spawner follows the documented API but has not run against AWS yet. Each commit costs
+  one journal append (an S3 PUT) and its latency.
 - Verified in local workerd (wrangler dev), Bun, and against an S3 emulator (moto). Not yet verified on a
   real Cloudflare deploy — in particular, local workerd does not enforce the 128MB isolate limit.
 
@@ -260,5 +296,7 @@ PGlite's filesystem during startup. `pglite.wasm`'s imported memory minimum is p
 bun test test/fs-model.test.ts test/fs.test.ts test/replication.test.ts   # unit + PGlite integration
 bun test test/tiering.test.ts                                              # eviction, faults, lazy restore/fork, detach
 moto_server -p 5055 & bun test test/s3.test.ts                            # S3 path (skips if no emulator)
+bun test test/journal.test.ts                                              # commit journal: crash, fencing, trim, rebuild
+moto_server -p 5055 & bun test test/aws-local.test.ts                     # router + host processes + S3: kill -9, takeover, idle
 npm run dev & bun test test/e2e-client.test.ts                            # full stack in workerd (skips if not running)
 ```

@@ -112,7 +112,11 @@ export class MicrovmSpawner implements Spawner {
     const id = r.microvmId!;
     let endpoint = r.endpoint!;
     // Wait for RUNNING: the VM takes traffic once its /run hook (tenant recovery) returned.
-    for (let i = 0; i < 600; i++) {
+    for (let i = 0; ; i++) {
+      if (i >= 600) {
+        await c.send(new m.TerminateMicrovmCommand({ microvmIdentifier: id })).catch(() => {});
+        throw new Error(`MicroVM ${id} for ${tenant} did not start within 5 minutes`);
+      }
       const g = await c.send(new m.GetMicrovmCommand({ microvmIdentifier: id }));
       endpoint = g.endpoint ?? endpoint;
       if (g.state === "RUNNING") break;

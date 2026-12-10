@@ -363,7 +363,16 @@ export class Replicator {
    * Ship (or continue shipping) one cut. Stops early when `budgetMs` is exceeded and returns
    * `{ more: true }`; call again (e.g. from a Durable Object alarm) to continue.
    */
-  async step({ budgetMs = 20_000, forceBase = false, detach = false }: { budgetMs?: number; forceBase?: boolean; detach?: boolean } = {}): Promise<{ more: boolean; committed?: number }> {
+  step(o: { budgetMs?: number; forceBase?: boolean; detach?: boolean } = {}): Promise<{ more: boolean; committed?: number }> {
+    // One step at a time: an explicit replicate() can overlap a background tick.
+    const run = this.stepChain.then(() => this.stepOnce(o));
+    this.stepChain = run.catch(() => {});
+    return run;
+  }
+
+  private stepChain: Promise<unknown> = Promise.resolve();
+
+  private async stepOnce({ budgetMs = 20_000, forceBase = false, detach = false }: { budgetMs?: number; forceBase?: boolean; detach?: boolean } = {}): Promise<{ more: boolean; committed?: number }> {
     if (this.state.fenced) throw new FencedError(this.state.fenced);
     if (!this.opened) await this.open();
     if (this.state.fenced) throw new FencedError(this.state.fenced);
@@ -603,7 +612,8 @@ export class Replicator {
     const all = await this.store.list(this.opts.prefix + "/");
     const now = Date.now();
     const dead = all
-      .filter((o) => !o.key.startsWith(this.key("pins") + "/") && !o.key.startsWith(this.key("j") + "/"))
+      // Pins, the journal and the router's registry are managed elsewhere.
+      .filter((o) => !o.key.startsWith(this.key("pins") + "/") && !o.key.startsWith(this.key("j") + "/") && o.key !== this.key("OWNER"))
       .filter((o) => !live.has(o.key) && !pinned.has(o.key) && now - o.lastModified >= minAgeMs)
       .map((o) => o.key);
     if (dead.length) await this.store.delete(dead);

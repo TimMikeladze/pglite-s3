@@ -67,6 +67,8 @@ export class TenantHost {
   private slots = new Map<string, Slot>();
   private lastRequest = Date.now();
   private inflight = 0;
+  /** This host's id in the router's registry (the MicroVM id, or pid-<pid> for local processes). */
+  hostId = `pid-${process.pid}`;
   private idleTimer: ReturnType<typeof setInterval> | null = null;
   readonly store: BlobStore | null;
   readonly journalStore: BlobStore | null;
@@ -169,8 +171,32 @@ export class TenantHost {
       return Response.json({ error: { message: `this host serves tenant "${only}" only` } }, { status: 421 });
     }
     if (m && !TENANT_RE.test(decodeURIComponent(m[1]))) return Response.json({ error: { message: "invalid tenant id" } }, { status: 400 });
-    return routeRequest(req, this.env.PGLITE_TOKEN, (t) => this.api(t));
+    const retry = req.clone() as Request;
+    const res = await routeRequest(req, this.env.PGLITE_TOKEN, (t) => this.api(t));
+    // Fenced, but the registry still names this host: another host sealed the journal and then
+    // lost the registration race (two routers started hosts at once). Take the tenant back.
+    if (res.status === 409 && m && (await this.shouldReclaim(decodeURIComponent(m[1]), res))) {
+      const t = decodeURIComponent(m[1]);
+      console.warn(`[pglite-s3 ${t}] fenced but still the registered owner: reclaiming`);
+      await this.api(t).resetFromRemote(t);
+      return routeRequest(retry, this.env.PGLITE_TOKEN, (x) => this.api(x));
+    }
+    return res;
   };
+
+  private async shouldReclaim(tenant: string, res: Response) {
+    if (!this.store) return false;
+    const body: any = await res.clone().json().catch(() => null);
+    if (!body?.error?.fenced) return false;
+    const prefix = (this.env.PGLITE_PREFIX ?? "tenants").replace(/\/+$/, "");
+    const got = await this.store.get(`${prefix}/${tenant}/OWNER`).catch(() => null);
+    if (!got) return false;
+    try {
+      return JSON.parse(new TextDecoder().decode(got.body)).id === this.hostId;
+    } catch {
+      return false;
+    }
+  }
 
   /**
    * Lambda MicroVM lifecycle hooks. /run names the tenant (run-hook payload) and recovers it
@@ -191,6 +217,7 @@ export class TenantHost {
       if (tenant) {
         if (!TENANT_RE.test(tenant)) return Response.json({ error: "invalid tenant" }, { status: 400 });
         this.env.PGLITE_HOST_TENANT = tenant;
+        if (body?.microvmId) this.hostId = String(body.microvmId);
         const r = await this.api(tenant).query(tenant, "select 1");
         if (!r.ok) return Response.json({ error: r.error }, { status: 500 });
       }
