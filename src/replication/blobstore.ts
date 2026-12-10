@@ -34,6 +34,11 @@ export interface S3StoreOptions {
   sessionToken?: string;
   /** Concurrency for multi-key deletes. Default 8. */
   deleteConcurrency?: number;
+  /**
+   * Address the bucket as a subdomain (https://<bucket>.<host>) instead of a path. Tigris buckets
+   * created since Feb 2025 accept only this. Default: on for *.tigris.dev, off elsewhere.
+   */
+  virtualHosted?: boolean;
 }
 
 export class S3Store implements BlobStore {
@@ -50,7 +55,11 @@ export class S3Store implements BlobStore {
       region: o.region ?? "auto",
       retries: 3,
     });
-    this.base = `${o.endpoint.replace(/\/+$/, "")}/${o.bucket}`;
+    const endpoint = new URL(o.endpoint);
+    const virtual = o.virtualHosted ?? endpoint.hostname.endsWith(".tigris.dev");
+    this.base = virtual
+      ? `${endpoint.protocol}//${o.bucket}.${endpoint.host}`
+      : `${o.endpoint.replace(/\/+$/, "")}/${o.bucket}`;
     this.deleteConcurrency = o.deleteConcurrency ?? 8;
   }
 

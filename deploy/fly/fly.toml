@@ -1,0 +1,32 @@
+# Used by scripts/deploy-fly.sh, which passes the app name, region and bucket.
+# One Machine with one volume: tenants are single-writer, so never scale this past one.
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PGLITE_DATA_DIR = "/data"
+  # Every commit is appended to Tigris before it is acknowledged; snapshots only bound replay.
+  PGLITE_JOURNAL = "objects"
+  PGLITE_REPLICATION_DELAY_MS = "300000"
+
+[[mounts]]
+  source = "pglite_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Suspended: no CPU or RAM billed, memory kept, so the next request resumes warm. Fly falls back
+  # to a cold start if the snapshot is gone; the volume and journal cover that.
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 200
+    hard_limit = 250
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

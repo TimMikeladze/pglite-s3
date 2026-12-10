@@ -30,21 +30,27 @@ export interface HostEnv extends EngineEnv {
   S3_REGION?: string;
   S3_ACCESS_KEY_ID?: string;
   S3_SECRET_ACCESS_KEY?: string;
+  /** "1": bucket as a subdomain, "0": as a path. Default: subdomain for *.tigris.dev only. */
+  S3_VIRTUAL_HOSTED?: string;
   /** Journal bucket, e.g. an S3 Express One Zone directory bucket (`name--usw2-az1--x-s3`). */
   S3_JOURNAL_BUCKET?: string;
 }
 
 export function storesFromEnv(env: HostEnv): { store: BlobStore | null; journalStore: BlobStore | null } {
   if (!env.S3_BUCKET) return { store: null, journalStore: null };
+  // AWS_ENDPOINT_URL_S3 and AWS_* keys are what `fly storage create` (Tigris) sets.
+  const endpoint = env.S3_ENDPOINT ?? process.env.AWS_ENDPOINT_URL_S3;
   const region = env.S3_REGION ?? process.env.AWS_REGION ?? "us-east-1";
+  const virtualHosted = env.S3_VIRTUAL_HOSTED ? env.S3_VIRTUAL_HOSTED === "1" : undefined;
   const make = (bucket: string): BlobStore =>
-    env.S3_ENDPOINT
+    endpoint
       ? new S3Store({
-          endpoint: env.S3_ENDPOINT,
+          endpoint,
           bucket,
           region,
-          accessKeyId: env.S3_ACCESS_KEY_ID ?? "",
-          secretAccessKey: env.S3_SECRET_ACCESS_KEY ?? "",
+          accessKeyId: env.S3_ACCESS_KEY_ID ?? process.env.AWS_ACCESS_KEY_ID ?? "",
+          secretAccessKey: env.S3_SECRET_ACCESS_KEY ?? process.env.AWS_SECRET_ACCESS_KEY ?? "",
+          virtualHosted,
         })
       : new SdkS3Store(bucket, { region });
   const store = make(env.S3_BUCKET);

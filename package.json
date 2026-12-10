@@ -24,6 +24,7 @@
     "deploy": "bash scripts/deploy-cloudflare.sh",
     "deploy:aws": "bash scripts/deploy-aws.sh",
     "deploy:aws:fargate": "bash scripts/deploy-aws-fargate.sh",
+    "deploy:fly": "bash scripts/deploy-fly.sh",
     "build:client": "tsc -p tsconfig.client.json",
     "prepare": "npm run build:client"
   },

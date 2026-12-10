@@ -4,3 +4,4 @@ src/wasm/generated/
 example/.dev.vars
 *.log
 .data/
+deploy/fly/.app
