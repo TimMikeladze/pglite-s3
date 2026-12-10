@@ -21,7 +21,7 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "dev": "npm run build:wasm && cd example && wrangler dev",
-    "deploy": "npm run build:wasm && cd example && wrangler deploy",
+    "deploy": "bash scripts/deploy-cloudflare.sh",
     "build:client": "tsc -p tsconfig.client.json",
     "prepare": "npm run build:client"
   },

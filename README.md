@@ -45,13 +45,15 @@ Vercel / any app ──HTTP──▶ Worker (auth, routing) ──RPC──▶ D
 ## Setup
 
 ```bash
-npm install
-npm run build:wasm                 # generates src/wasm/generated (re-run after upgrading PGlite)
-cd example
-npx wrangler r2 bucket create pglite-s3
-npx wrangler secret put PGLITE_TOKEN
-npx wrangler deploy
+bun install
+bun run deploy
 ```
+
+`bun run deploy` (`scripts/deploy-cloudflare.sh`) builds the WASM (`src/wasm/generated`), logs in to
+wrangler if needed, creates the R2 bucket from `example/wrangler.jsonc` if it is missing, and deploys.
+On the first deploy it generates `PGLITE_TOKEN`, uploads it as a secret and prints it once; later
+deploys keep the existing one. `PGLITE_TOKEN=... bun run deploy` sets or rotates it. Extra args go to
+`wrangler deploy`, e.g. `bun run deploy --dry-run` to check the bundle without uploading.
 
 Requires Workers Paid (bundle is ~7.3MB gzipped; free plan limit is 3MB).
 
