@@ -87,7 +87,8 @@ const rows = await dbFor("acme").select().from(schema.users);
 
 Plain SQL: `client.tenant("acme").query("select * from t where id = $1", [1])`, `.exec(sql)`,
 `.transaction([{ sql, params }, ...])` (atomic, one round trip), `.status()`, `.replicate({ base })`,
-`.destroy()`, `.fork(to, { at })`, `.history()`.
+`.destroy()`, `.fork(to, { at })`, `.history()`, `.detach()`. Requests time out after 60s by default
+(`createClient({ timeoutMs })`).
 
 The client is published as compiled ESM (`npm run build:client`, run automatically on install from git), so
 Next.js on Vercel can import it without `transpilePackages`.
@@ -97,7 +98,15 @@ dates, `int8`, `numeric` and `bytea` as Postgres text.
 
 ### HTTP API
 
-All routes need `Authorization: Bearer <PGLITE_TOKEN>`; tenant ids match `[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}`.
+All routes need `Authorization: Bearer <token>`; tenant ids match `[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}`.
+
+Two kinds of token:
+
+- `PGLITE_TOKEN` can call every route for every tenant.
+- A tenant token, `await tenantToken(PGLITE_TOKEN, "acme")` from `pglite-s3/client`, can call only `query`,
+  `exec`, `transaction`, `status` and `history`, and only for `acme` (401 for other tenants, 403 for other
+  routes). It is an HMAC of the tenant id, so nothing is stored, and rotating `PGLITE_TOKEN` revokes all of
+  them. Use it for code you trust less than your backend, such as an edge function or a per-customer job.
 
 | Route | Body | Returns |
 |---|---|---|
@@ -145,8 +154,13 @@ A fork is a new HEAD under its own prefix that lists the parent's base and delta
 version. Nothing is copied; the fork's Durable Object restores from those packs on its first query and
 writes its own changes under its own prefix. To keep the shared packs alive, the fork writes a pin into
 every database it borrows from (`<parent>/pins/<fork>.json`, grandparents included for a fork of a fork),
-and every deletion path honors pins. A fork detaches on its first full snapshot (`replicate({ base: true })`,
-or automatically when its deltas outgrow the base), which drops its pins. Destroying a fork releases its
+and every deletion path honors pins. A fork detaches on its first full snapshot (`detach()`, or automatically
+when its deltas outgrow the base), which drops its pins. Pins whose fork no longer needs them (it detached or
+was destroyed, but cleanup failed; or it died while being created) are pruned automatically, so a failed
+cleanup never blocks garbage collection or destroy for good.
+
+Forking "now" waits only for writes acknowledged before the call, so it finishes under constant write load.
+Forking a cold tenant, or at an earlier version, reads HEAD only and does not load the database. Destroying a fork releases its
 pins; destroying a tenant that still has forks is refused.
 
 Point-in-time forks can use any version in `history()`: the base and every delta since. History is trimmed

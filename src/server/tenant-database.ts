@@ -6,7 +6,7 @@ import { installWasmShim } from "../wasm/shim";
 import { bundledExtensions } from "../wasm/extensions";
 import { DOStorageFS } from "../fs/do-storage-fs";
 import { fromDurableObjectStorage } from "../fs/storage";
-import { Replicator, FencedError, ForkError, forkDatabase, type Head } from "../replication/replicator";
+import { Replicator, FencedError, ForkError, forkDatabase, livePins, readHistory, type Head } from "../replication/replicator";
 import { R2Store, S3Store, type BlobStore, type R2BucketLike } from "../replication/blobstore";
 import { DEFAULT_POSTGRESQL_CONF, INITIAL_MEMORY } from "../config";
 import { DRIVER_PARSERS } from "./parsers";
@@ -62,12 +62,14 @@ export function storeFromEnv(env: PgliteEnv): BlobStore | null {
 
 const errorOf = (e: any) => ({
   message: String(e?.message ?? e),
-  code: e?.code as string | undefined,
+  // Only Postgres SQLSTATE codes (5 characters); other errors carry numeric or library codes.
+  code: typeof e?.code === "string" && /^[0-9A-Z]{5}$/.test(e.code) ? (e.code as string) : undefined,
   detail: e?.detail as string | undefined,
   hint: e?.hint as string | undefined,
   position: e?.position as string | undefined,
   fenced: e instanceof FencedError || e?.name === "FencedError" || undefined,
-  conflict: e instanceof ForkError || e?.name === "ForkError" || undefined,
+  conflict: ((e instanceof ForkError || e?.name === "ForkError") && e.status !== 400) || undefined,
+  invalid: ((e instanceof ForkError || e?.name === "ForkError") && e.status === 400) || undefined,
 });
 
 const toResult = (r: Results<any>): QueryResult => ({
@@ -190,7 +192,14 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
 
   async alarm() {
     this.alarmSet = false;
-    const tenant = this.fs?.getMeta("tenant") ?? (await this.ctx.storage.sql.exec(`SELECT v FROM fs_meta WHERE k='tenant'`).toArray()[0]?.v);
+    let tenant: unknown = this.fs?.getMeta("tenant");
+    if (!tenant) {
+      try {
+        tenant = this.ctx.storage.sql.exec(`SELECT v FROM fs_meta WHERE k='tenant'`).toArray()[0]?.v;
+      } catch {
+        return; // nothing stored here (destroyed or never used): a stray alarm
+      }
+    }
     if (!tenant) return;
     await this.ensureStorage(String(tenant));
     if (!this.rep || this.rep.fenced) return;
@@ -293,29 +302,52 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
    */
   fork(tenant: string, to: string, opts: { at?: number } = {}) {
     return this.run(async () => {
+      if (!TENANT_RE.test(tenant)) throw new Error(`invalid tenant id "${tenant}"`);
       if (!TENANT_RE.test(to)) throw new Error(`invalid tenant id "${to}"`);
-      if (to === tenant) throw new ForkError("cannot fork a tenant onto itself");
-      await this.ensureStorage(tenant);
-      if (!this.rep) throw new Error("forking needs replication (set BUCKET or S3_* bindings)");
-      if (this.fencedReason ?? this.rep.fenced) throw new FencedError(`database is fenced: ${this.fencedReason ?? this.rep.fenced}`);
-      if (opts.at === undefined) {
+      if (to === tenant) throw new ForkError("cannot fork a tenant onto itself", 400);
+      const store = storeFromEnv(this.env);
+      if (!store) throw new Error("forking needs replication (set BUCKET or S3_* bindings)");
+      let atLeast: number | undefined;
+      // A point-in-time fork, or a fork of an object holding no local data, only needs HEAD:
+      // don't restore the whole database into this object first.
+      if (opts.at === undefined && (this.fs || !this.localIsEmpty())) {
+        await this.ensureStorage(tenant);
+        const rep = this.rep!;
+        if (this.fencedReason ?? rep.fenced) throw new FencedError(`database is fenced: ${this.fencedReason ?? rep.fenced}`);
         await this.pg?.syncToFs();
-        for (let i = 0; i < 10_000 && (this.rep.pending || this.rep.status().shipping); i++) {
-          await this.rep.step({ budgetMs: 25_000 });
+        // Wait for every write acknowledged before this call, not for writes that keep arriving.
+        const target = this.fs!.lastChangeVersion;
+        for (let i = 0; rep.status().lastHi < target || rep.status().shipping; i++) {
+          if (i > 10_000) throw new Error("replication did not catch up; try again");
+          await rep.step({ budgetMs: 25_000 });
         }
+        atLeast = target;
       }
-      const r = await forkDatabase(this.rep.store, { fromPrefix: prefixFor(this.env, tenant), toPrefix: prefixFor(this.env, to), at: opts.at });
+      const r = await forkDatabase(store, { fromPrefix: prefixFor(this.env, tenant), toPrefix: prefixFor(this.env, to), at: opts.at, atLeast });
       return { tenant: to, from: tenant, version: r.hi };
     });
   }
 
-  /** Versions of this tenant that can be forked from (point-in-time), oldest first. */
+  /** Versions of this tenant that can be forked from (point-in-time), oldest first. Reads HEAD only. */
   history(tenant: string) {
     return this.run(async () => {
-      await this.ensureStorage(tenant);
-      if (!this.rep) throw new Error("history needs replication (set BUCKET or S3_* bindings)");
-      return { versions: await this.rep.history(), forks: await this.rep.listForks() };
+      if (!TENANT_RE.test(tenant)) throw new Error(`invalid tenant id "${tenant}"`);
+      const store = storeFromEnv(this.env);
+      if (!store) throw new Error("history needs replication (set BUCKET or S3_* bindings)");
+      const prefix = prefixFor(this.env, tenant);
+      const forks = (await livePins(store, prefix)).map((p) => p.child.split("/").pop()!);
+      return { versions: await readHistory(store, prefix), forks };
     });
+  }
+
+  /** True when this object's storage holds no database (never used, or destroyed). */
+  private localIsEmpty(): boolean {
+    try {
+      const r = this.ctx.storage.sql.exec(`SELECT COUNT(*) AS c FROM fs_node`).toArray()[0] as { c: number } | undefined;
+      return !r || Number(r.c) <= 1;
+    } catch {
+      return true; // table does not exist yet
+    }
   }
 
   /**
@@ -331,26 +363,31 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
       let deleted = 0;
       const store = storeFromEnv(this.env);
       if (store) {
-        const prefix = `${prefixFor(this.env, tenant)}/`;
-        const forks = (await store.list(`${prefix}pins/`)).map((o) => o.key.slice(`${prefix}pins/`.length).replace(/\.json$/, ""));
-        if (forks.length) {
-          throw new ForkError(
+        const base = prefixFor(this.env, tenant);
+        const prefix = `${base}/`;
+        const refuse = (forks: string[]) =>
+          new ForkError(
             `refusing to destroy: forks still read this database's data (${forks.join(", ")}). ` +
-              `Destroy them, or detach each with POST /replicate { "base": true }.`,
+              `Destroy them, or detach each (client.detach() / POST /replicate { "base": true }).`,
           );
+        const forks = (await livePins(store, base)).map((p) => p.child.split("/").pop()!);
+        if (forks.length) throw refuse(forks);
+        const headObj = await store.get(`${prefix}HEAD`);
+        // HEAD first: once it is gone the tenant no longer exists and no new fork can start from it.
+        if (headObj) await store.delete([`${prefix}HEAD`]);
+        // A fork created between the check and the delete would point at data we are about to
+        // remove: put HEAD back and refuse.
+        const late = (await livePins(store, base)).map((p) => p.child.split("/").pop()!);
+        if (late.length) {
+          if (headObj) await store.put(`${prefix}HEAD`, headObj.body);
+          throw refuse(late);
         }
         // If this database is itself a fork, release the pins it holds on its sources.
-        const headObj = await store.get(`${prefix}HEAD`);
         const pins = headObj ? ((JSON.parse(new TextDecoder().decode(headObj.body)) as Head).parent?.pins ?? []) : [];
         if (pins.length) await store.delete(pins);
         const keys = (await store.list(prefix)).map((o) => o.key);
-        // HEAD first: once it is gone the tenant no longer exists (a fresh object will not restore
-        // it). If we crash before the rest is deleted, the leftovers are unreferenced garbage.
-        const head = keys.filter((k) => k.endsWith("/HEAD"));
-        const rest = keys.filter((k) => !k.endsWith("/HEAD"));
-        await store.delete(head);
-        await store.delete(rest);
-        deleted = keys.length;
+        await store.delete(keys);
+        deleted = keys.length + (headObj ? 1 : 0);
       }
       await this.ctx.storage.deleteAlarm();
       await this.ctx.storage.deleteAll();

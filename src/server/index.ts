@@ -1,2 +1,2 @@
 export { TenantDatabase, storeFromEnv, type PgliteEnv } from "./tenant-database";
-export { handleRequest, tenantStub, default } from "./worker";
+export { handleRequest, tenantStub, tenantToken, default } from "./worker";

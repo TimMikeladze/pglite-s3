@@ -108,3 +108,49 @@ test("fork of a fork pins the grandparent too", async () => {
   expect(await vals((await open(store, "t/f2")).pg)).toBe("g,f1");
   expect((await a.rep.listForks()).sort()).toEqual(["f2"]);
 }, 300_000);
+
+import { ownerOf, livePins } from "../src/replication/replicator";
+
+test("ownerOf parses from the end, so tenants named b, d or n are safe", () => {
+  expect(ownerOf("tenants/acme/d/000000000003-abcd1234/000000.pack")).toBe("tenants/acme");
+  expect(ownerOf("tenants/b/d/000000000003-abcd1234/000000.pack")).toBe("tenants/b");
+  expect(ownerOf("tenants/d/b/000000000001-abcd1234/000002.pack")).toBe("tenants/d");
+  expect(ownerOf("tenants/n/n/000000000004-abcd1234.json.gz")).toBe("tenants/n");
+  expect(ownerOf("x/b/n/b/000000000001-abcd1234/000000.pack")).toBe("x/b/n");
+  expect(() => ownerOf("tenants/acme/HEAD")).toThrow();
+});
+
+test("forks of tenants named like key segments work end to end", async () => {
+  const store = new MemoryStore();
+  const a = await open(store, "t/b");
+  await a.pg.exec(`create table t(id int primary key, v text); insert into t values (1,'x');`);
+  await drain(a.rep);
+  const r = await forkDatabase(store, { fromPrefix: "t/b", toPrefix: "t/d" });
+  expect(r.pins).toEqual(["t/b/pins/d.json"]);
+  expect(await vals((await open(store, "t/d")).pg)).toBe("x");
+}, 120_000);
+
+test("stale pins are pruned; a fork that is still being created keeps its pin", async () => {
+  const store = new MemoryStore();
+  const a = await open(store, "t/s");
+  await a.pg.exec(`create table t(id int primary key, v text); insert into t values (1,'x');`);
+  await drain(a.rep);
+  const put = (k: string, child: string, createdAt: string) =>
+    store.put(k, new TextEncoder().encode(JSON.stringify({ child, keys: ["t/s/b/x/000000.pack"], createdAt })));
+  // fork died before writing its HEAD, long ago -> stale
+  await put("t/s/pins/dead.json", "t/dead", new Date(Date.now() - 3600_000).toISOString());
+  // fork being created right now (no HEAD yet) -> kept
+  await put("t/s/pins/creating.json", "t/creating", new Date().toISOString());
+  // fork that detached but whose pin cleanup failed -> stale
+  await forkDatabase(store, { fromPrefix: "t/s", toPrefix: "t/detached" });
+  const c = await open(store, "t/detached");
+  const realDelete = store.delete.bind(store);
+  store.delete = async (keys) => realDelete(keys.filter((k) => !k.includes("/pins/"))); // cleanup "fails"
+  await drain(c.rep, { forceBase: true });
+  store.delete = realDelete;
+  expect(store.objects.has("t/s/pins/detached.json")).toBe(true);
+  const live = await livePins(store, "t/s");
+  expect(live.map((p) => p.child)).toEqual(["t/creating"]);
+  expect(store.objects.has("t/s/pins/dead.json")).toBe(false);
+  expect(store.objects.has("t/s/pins/detached.json")).toBe(false);
+}, 120_000);

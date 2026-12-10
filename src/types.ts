@@ -25,6 +25,8 @@ export interface RpcError {
   fenced?: boolean;
   /** The request conflicts with existing state (fork target exists, live forks, ...). */
   conflict?: boolean;
+  /** The request is invalid (e.g. a fork version that is not in history). */
+  invalid?: boolean;
 }
 
 export type RpcResult<T> = { ok: true; result: T } | { ok: false; error: RpcError };

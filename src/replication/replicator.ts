@@ -383,16 +383,7 @@ export class Replicator {
 
   private async pinnedKeys(): Promise<Set<string>> {
     const pinned = new Set<string>();
-    for (const o of await this.store.list(this.key("pins") + "/")) {
-      const got = await this.store.get(o.key);
-      if (!got) continue;
-      try {
-        for (const k of (JSON.parse(new TextDecoder().decode(got.body)) as Pin).keys) pinned.add(k);
-      } catch {
-        // unreadable pin: be conservative and keep everything this round
-        throw new Error(`unreadable pin ${o.key}`);
-      }
-    }
+    for (const p of await livePins(this.store, this.opts.prefix)) for (const k of p.keys) pinned.add(k);
     return pinned;
   }
 
@@ -407,17 +398,12 @@ export class Replicator {
 
   /** Forks that currently pin this database's objects. */
   async listForks(): Promise<string[]> {
-    return (await this.store.list(this.key("pins") + "/")).map((o) => o.key.slice(this.key("pins").length + 1).replace(/\.json$/, ""));
+    return (await livePins(this.store, this.opts.prefix)).map((p) => p.child.split("/").pop()!);
   }
 
   /** Versions that can be forked from, oldest first. */
   async history(): Promise<HistoryPoint[]> {
-    const { head } = await this.readHead();
-    if (!head) return [];
-    const out: HistoryPoint[] = [];
-    if (head.base) out.push({ hi: head.base.hi, kind: "base", at: head.base.at ?? null });
-    for (const d of head.deltas) out.push({ hi: d.hi, kind: "delta", at: d.at ?? null });
-    return out;
+    return readHistory(this.store, this.opts.prefix);
   }
 
   /** Delete objects under the prefix that HEAD does not reference (e.g. from crashed ships). */
@@ -445,14 +431,61 @@ export class Replicator {
   }
 }
 
-/** The database prefix that owns an object key (`tenants/acme/d/…` → `tenants/acme`). */
-export const ownerOf = (key: string) => key.replace(/\/(?:b|d|n)\/[^]*$/, "");
+/**
+ * The database prefix that owns an object key. Keys are `<prefix>/b|d/<tag>/<n>.pack` or
+ * `<prefix>/n/<tag>.json.gz`, so parse from the end: a tenant may itself be named "b", "d" or "n".
+ */
+export const ownerOf = (key: string) => {
+  const parts = key.split("/");
+  const strip = key.endsWith(".pack") ? 3 : key.endsWith(".json.gz") ? 2 : 0;
+  if (!strip || parts.length <= strip) throw new Error(`not a pglite-s3 data key: ${key}`);
+  return parts.slice(0, -strip).join("/");
+};
 
 export class ForkError extends Error {
-  constructor(msg: string) {
+  /** 409: conflicts with existing state; 400: the request itself is invalid. */
+  readonly status: 400 | 409;
+  constructor(msg: string, status: 400 | 409 = 409) {
     super(msg);
     this.name = "ForkError";
+    this.status = status;
   }
+}
+
+/**
+ * Pins that still protect something. A pin is stale when its fork no longer references the
+ * pinned keys (it detached or was destroyed) or when its fork never got a HEAD (creation died
+ * part-way; only after `graceMs`, so a fork being created right now keeps its pin). Stale pins are
+ * deleted here, so a failed cleanup can never block garbage collection or destroy for good.
+ */
+export async function livePins(
+  store: BlobStore,
+  prefix: string,
+  { graceMs = 10 * 60 * 1000 }: { graceMs?: number } = {},
+): Promise<{ key: string; child: string; keys: string[] }[]> {
+  const live: { key: string; child: string; keys: string[] }[] = [];
+  const stale: string[] = [];
+  for (const o of await store.list(`${prefix}/pins/`)) {
+    const got = await store.get(o.key);
+    if (!got) continue;
+    let pin: Pin;
+    try {
+      pin = JSON.parse(new TextDecoder().decode(got.body));
+    } catch {
+      throw new Error(`unreadable pin ${o.key}`); // be conservative: keep everything
+    }
+    const childHead = await store.get(`${pin.child}/HEAD`);
+    if (!childHead) {
+      if (Date.now() - Date.parse(pin.createdAt) > graceMs) stale.push(o.key);
+      else live.push({ key: o.key, child: pin.child, keys: pin.keys });
+      continue;
+    }
+    const h = JSON.parse(new TextDecoder().decode(childHead.body)) as Head;
+    if (!h.parent?.pins?.includes(o.key)) stale.push(o.key);
+    else live.push({ key: o.key, child: pin.child, keys: pin.keys });
+  }
+  if (stale.length) await store.delete(stale);
+  return live;
 }
 
 /**
@@ -463,17 +496,20 @@ export class ForkError extends Error {
  */
 export async function forkDatabase(
   store: BlobStore,
-  o: { fromPrefix: string; toPrefix: string; at?: number },
+  o: { fromPrefix: string; toPrefix: string; at?: number; atLeast?: number },
 ): Promise<{ hi: number; pins: string[] }> {
   const from = o.fromPrefix.replace(/\/+$/, "");
   const to = o.toPrefix.replace(/\/+$/, "");
-  if (from === to) throw new ForkError("cannot fork a database onto itself");
+  if (from === to) throw new ForkError("cannot fork a database onto itself", 400);
   const childName = to.split("/").pop()!;
   for (let attempt = 0; attempt < 5; attempt++) {
     const got = await store.get(`${from}/HEAD`);
     if (!got) throw new ForkError(`source has no committed data yet (${from}/HEAD missing)`);
     const head = JSON.parse(new TextDecoder().decode(got.body)) as Head;
     if (!head.base) throw new ForkError("source has no base snapshot yet");
+    if (o.atLeast !== undefined && head.hi < o.atLeast) {
+      throw new ForkError(`source HEAD is at ${head.hi}, behind the requested ${o.atLeast}; retry`);
+    }
     const at = o.at ?? head.hi;
     let deltas: Head["deltas"];
     let nodes: string | undefined;
@@ -484,12 +520,12 @@ export async function forkDatabase(
       const i = head.deltas.findIndex((d) => d.hi === at);
       if (i < 0) {
         const points = [head.base.hi, ...head.deltas.map((d) => d.hi)].join(", ");
-        throw new ForkError(`version ${at} is not in the source's history (available: ${points})`);
+        throw new ForkError(`version ${at} is not in the source's history (available: ${points})`, 400);
       }
       deltas = head.deltas.slice(0, i + 1);
       nodes = deltas[i].nodes ?? (at === head.hi ? head.nodes : undefined);
     }
-    if (!nodes) throw new ForkError(`version ${at} predates per-version file tables; fork the latest version instead`);
+    if (!nodes) throw new ForkError(`version ${at} predates per-version file tables; fork the latest version instead`, 400);
 
     // Pin every referenced key in the database that owns it.
     const keys = [...head.base.packs, ...deltas.flatMap((d) => d.packs), nodes];
@@ -530,4 +566,15 @@ export async function forkDatabase(
     return { hi: at, pins };
   }
   throw new ForkError("source kept rebasing during the fork; try again");
+}
+
+/** Versions of a database that can be forked from, oldest first. Reads HEAD only. */
+export async function readHistory(store: BlobStore, prefix: string): Promise<HistoryPoint[]> {
+  const got = await store.get(`${prefix}/HEAD`);
+  if (!got) return [];
+  const head = JSON.parse(new TextDecoder().decode(got.body)) as Head;
+  const out: HistoryPoint[] = [];
+  if (head.base) out.push({ hi: head.base.hi, kind: "base", at: head.base.at ?? null });
+  for (const d of head.deltas) out.push({ hi: d.hi, kind: "delta", at: d.at ?? null });
+  return out;
 }

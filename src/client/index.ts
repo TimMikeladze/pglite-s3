@@ -4,9 +4,23 @@ export type { QueryResult, RowMode, Statement, TenantStatus, RpcError, ForkResul
 export interface ClientOptions {
   /** Base URL of the deployed Worker, e.g. https://pglite.example.workers.dev */
   url: string;
-  /** PGLITE_TOKEN shared secret. */
+  /** PGLITE_TOKEN, or a tenant token from tenantToken() (limited to one tenant's queries). */
   token: string;
   fetch?: typeof fetch;
+  /** Per-request timeout. Default 60s; 0 disables. */
+  timeoutMs?: number;
+}
+
+/**
+ * Derive a token that can only query one tenant (query, exec, transaction, status, history).
+ * Run this on your server with PGLITE_TOKEN; hand the result to code you trust less.
+ */
+export async function tenantToken(adminToken: string, tenant: string): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(adminToken), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`tenant:${tenant}`)));
+  let bin = "";
+  for (const b of sig) bin += String.fromCharCode(b);
+  return "t1." + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 export class PgliteS3Error extends Error {
@@ -16,6 +30,7 @@ export class PgliteS3Error extends Error {
   position?: string;
   fenced?: boolean;
   conflict?: boolean;
+  invalid?: boolean;
   status: number;
   constructor(status: number, e: RpcError) {
     super(e.message);
@@ -31,11 +46,19 @@ export class TenantClient {
 
   private async call<T>(method: "GET" | "POST", action: string, body?: unknown): Promise<T> {
     const f = this.o.fetch ?? fetch;
-    const res = await f(`${this.o.url.replace(/\/+$/, "")}/v1/tenants/${encodeURIComponent(this.tenant)}/${action}`, {
-      method,
-      headers: { authorization: `Bearer ${this.o.token}`, ...(body ? { "content-type": "application/json" } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const timeout = this.o.timeoutMs ?? 60_000;
+    let res: Response;
+    try {
+      res = await f(`${this.o.url.replace(/\/+$/, "")}/v1/tenants/${encodeURIComponent(this.tenant)}/${action}`, {
+        method,
+        headers: { authorization: `Bearer ${this.o.token}`, ...(body ? { "content-type": "application/json" } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: timeout > 0 ? AbortSignal.timeout(timeout) : undefined,
+      });
+    } catch (e: any) {
+      if (e?.name === "TimeoutError") throw new PgliteS3Error(0, { message: `request timed out after ${timeout}ms (${method} ${action})` });
+      throw e;
+    }
     const text = await res.text();
     let data: any;
     try {
@@ -81,6 +104,14 @@ export class TenantClient {
   async fork(to: string, opts: { at?: number } = {}) {
     const r = await this.call<ForkResult>("POST", "fork", { to, at: opts.at });
     return Object.assign(new TenantClient(this.o, r.tenant), { version: r.version });
+  }
+
+  /**
+   * Stop sharing data with the database this one was forked from by writing a full snapshot of
+   * its own. Afterwards the parent can garbage-collect or be destroyed independently.
+   */
+  detach() {
+    return this.replicate({ base: true });
   }
 
   /** Versions that can be forked from, and forks that currently share this tenant's data. */

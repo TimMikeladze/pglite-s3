@@ -16,12 +16,30 @@ import type { RpcResult } from "../types";
  *   GET  /v1/tenants/:tenant/history                                     -> { versions, forks }
  *   GET  /healthz
  *
+ * Auth: PGLITE_TOKEN may call everything. A tenant token (tenantToken(PGLITE_TOKEN, id)) may call
+ * query, exec, transaction, status and history for that one tenant only (403 otherwise).
+ *
  * Errors: { error: { message, code?, detail?, hint?, position?, fenced? } } with 400 (SQL),
  * 401 (auth), 404, 409 (fenced, or a conflict such as an existing fork target) or 500.
  */
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+/** Routes a tenant-scoped token may call. Everything else needs PGLITE_TOKEN. */
+const TENANT_ROUTES = new Set(["POST query", "POST exec", "POST transaction", "GET status", "GET history"]);
+
+/**
+ * Token scoped to one tenant: base64url(HMAC-SHA256(PGLITE_TOKEN, "tenant:" + id)). Derived, so
+ * nothing is stored; rotating PGLITE_TOKEN revokes every tenant token.
+ */
+export async function tenantToken(secret: string, tenant: string): Promise<string> {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`tenant:${tenant}`)));
+  let bin = "";
+  for (const b of sig) bin += String.fromCharCode(b);
+  return "t1." + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
 
 async function safeEqual(a: string, b: string) {
   const enc = new TextEncoder();
@@ -34,7 +52,7 @@ async function safeEqual(a: string, b: string) {
 
 function reply<T>(r: RpcResult<T>) {
   if (r.ok) return json(r.result);
-  const status = r.error.fenced || r.error.conflict ? 409 : r.error.code ? 400 : /invalid tenant|holds tenant|refusing to destroy/.test(r.error.message) ? 400 : 500;
+  const status = r.error.invalid ? 400 : r.error.fenced || r.error.conflict ? 409 : r.error.code ? 400 : /invalid tenant|holds tenant|refusing to destroy/.test(r.error.message) ? 400 : 500;
   return json({ error: r.error }, status);
 }
 
@@ -50,7 +68,7 @@ export async function handleRequest(req: Request, env: PgliteEnv): Promise<Respo
   if (!env.PGLITE_TOKEN) return json({ error: { message: "PGLITE_TOKEN is not configured" } }, 500);
   const auth = req.headers.get("authorization") ?? "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-  if (!token || !(await safeEqual(token, env.PGLITE_TOKEN))) return json({ error: { message: "unauthorized" } }, 401);
+  if (!token) return json({ error: { message: "unauthorized" } }, 401);
 
   const m = /^\/v1\/tenants\/([^/]+)\/([a-z-]+)$/.exec(url.pathname);
   if (!m) return json({ error: { message: "not found" } }, 404);
@@ -61,6 +79,13 @@ export async function handleRequest(req: Request, env: PgliteEnv): Promise<Respo
     return json({ error: { message: "invalid tenant id" } }, 400);
   }
   const action = m[2];
+
+  if (!(await safeEqual(token, env.PGLITE_TOKEN))) {
+    const scoped = token.startsWith("t1.") && (await safeEqual(token, await tenantToken(env.PGLITE_TOKEN, tenant)));
+    if (!scoped) return json({ error: { message: "unauthorized" } }, 401);
+    if (!TENANT_ROUTES.has(`${req.method} ${action}`))
+      return json({ error: { message: `a tenant token cannot call ${req.method} ${action}` } }, 403);
+  }
   const stub = tenantStub(env, tenant);
   let body: any = {};
   if (req.method === "POST") {

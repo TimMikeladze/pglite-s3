@@ -113,7 +113,7 @@ test.skipIf(!up)("fork over HTTP: isolation, point-in-time, destroy guards, deta
   expect((await old.query<{ v: string }>(`select string_agg(v, ',' order by id) v from t`)).rows[0].v).toBe("a");
   // fork target must be new; bad version rejected
   await expect(main.fork(`${id}-dev`)).rejects.toMatchObject({ status: 409 });
-  await expect(main.fork(`${id}-x`, { at: 987654321 })).rejects.toMatchObject({ status: 409 });
+  await expect(main.fork(`${id}-x`, { at: 987654321 })).rejects.toMatchObject({ status: 400 });
   // parent with live forks can't be destroyed
   await expect(main.destroy()).rejects.toMatchObject({ status: 409 });
   // destroying one fork releases its pin; detaching the other releases its pin
@@ -125,3 +125,17 @@ test.skipIf(!up)("fork over HTTP: isolation, point-in-time, destroy guards, deta
   expect((await dev.query<{ v: string }>(`select string_agg(v, ',' order by id) v from t`)).rows[0].v).toBe("a,b,dev");
   await dev.destroy();
 }, 300_000);
+
+import { tenantToken } from "../src/client/index";
+
+test.skipIf(!up)("tenant tokens are limited to one tenant and to data routes", async () => {
+  const id = `tok-${Date.now()}`;
+  await client.tenant(id).exec(`create table k(v int); insert into k values (7);`);
+  const scoped = createClient({ url, token: await tenantToken("dev-token", id) });
+  expect((await scoped.tenant(id).query<{ v: number }>(`select v from k`)).rows[0].v).toBe(7);
+  await expect(scoped.tenant(`${id}-other`).query(`select 1`)).rejects.toMatchObject({ status: 401 });
+  await expect(scoped.tenant(id).fork(`${id}-f`)).rejects.toMatchObject({ status: 403 });
+  await expect(scoped.tenant(id).destroy()).rejects.toMatchObject({ status: 403 });
+  expect((await scoped.tenant(id).history()).forks).toEqual([]);
+  await client.tenant(id).destroy();
+}, 120_000);
