@@ -80,6 +80,30 @@ class FsError extends Error {
   }
 }
 
+/** A chunk location moved to a new file id by truncate(), carried by the journal. */
+export interface JournalLoc {
+  fid: number;
+  idx: number;
+  ver: number;
+  key: string;
+  off: number;
+  len: number;
+  fmt: number;
+}
+
+/** One journal record: the state of everything that changed since the previous record. */
+export interface JournalRecord {
+  /** Filesystem version when taken. Records with ver <= a snapshot's hi are covered by it. */
+  ver: number;
+  /** Chunk format of `chunks`. */
+  fmt: number;
+  nextFid: number;
+  chunks: CutChunk[];
+  nodes: FsNode[];
+  deleted: string[];
+  locs: JournalLoc[];
+}
+
 /** Where a committed chunk lives in object storage. */
 export interface RemoteLoc {
   fid: number;
@@ -146,6 +170,11 @@ export class DOStorageFS extends BaseFilesystem {
   private tick = 0;
   /** True when some chunk may live only in object storage (fs_loc rows without local data). */
   private hasLocs = false;
+  /** Changes since the last takeJournal() (only tracked when journaling is on). */
+  private journaling = false;
+  private jChunks = new Set<number>();
+  private jNodes = new Set<string>();
+  private jLocs = new Set<number>();
   /** Stored chunk format: 1 = raw (legacy), 2 = tagged (raw or compressed). */
   private fmt = 2;
   stats = { flushes: 0, chunkReads: 0, chunkWrites: 0, cacheHits: 0 };
@@ -242,6 +271,7 @@ export class DOStorageFS extends BaseFilesystem {
 
   private persistNode(n: FsNode) {
     this.noteChange();
+    if (this.journaling) this.jNodes.add(n.path);
     this.storage.sql.exec(
       `INSERT INTO fs_node(path, fid, mode, size, mtime) VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(path) DO UPDATE SET fid=excluded.fid, mode=excluded.mode, size=excluded.size, mtime=excluded.mtime`,
@@ -391,6 +421,99 @@ export class DOStorageFS extends BaseFilesystem {
     this.flush();
     this.pg = undefined;
     this.fds.clear();
+  }
+
+  // ---------------------------------------------------------------- commit journal
+
+  /**
+   * Track every change so it can be shipped to a durable journal after each flush (for hosts
+   * whose local storage is not durable). Changes before this call are not tracked.
+   */
+  enableJournal() {
+    this.journaling = true;
+  }
+
+  get journalPending() {
+    return this.jChunks.size + this.jNodes.size + this.jLocs.size > 0;
+  }
+
+  /**
+   * Everything that changed since the last call, as current state (chunk rows, node rows or their
+   * deletion, moved remote locations), or null. Call right after flush(): the record then makes
+   * the flushed state durable once it is in the journal. Applying records in order on top of an
+   * older state reproduces this one (chunks: highest version wins; nodes: last record wins).
+   */
+  takeJournal(): JournalRecord | null {
+    this.flush();
+    if (!this.journalPending) return null;
+    const sql = this.storage.sql;
+    const chunks: CutChunk[] = [];
+    for (const k of this.jChunks) {
+      const fid = Math.floor(k / 1_000_000_000);
+      const idx = k % 1_000_000_000;
+      const r = sql.exec<{ ver: number; data: unknown }>(`SELECT ver, data FROM fs_chunk WHERE fid=? AND idx=?`, fid, idx).toArray()[0];
+      if (r) chunks.push({ fid, idx, ver: Number(r.ver), data: blob(r.data).slice() });
+    }
+    const nodes: FsNode[] = [];
+    const deleted: string[] = [];
+    for (const p of this.jNodes) {
+      const n = this.nodes.get(p);
+      if (n) nodes.push({ ...n });
+      else deleted.push(p);
+    }
+    const locs: JournalLoc[] = [];
+    for (const k of this.jLocs) {
+      const fid = Math.floor(k / 1_000_000_000);
+      const idx = k % 1_000_000_000;
+      const r = sql
+        .exec<{ ver: number; key: string; off: number; len: number; fmt: number }>(
+          `SELECT l.ver, p.key, l.off, l.len, l.fmt FROM fs_loc l JOIN fs_pack p ON p.id=l.pack WHERE l.fid=? AND l.idx=?`,
+          fid, idx,
+        )
+        .toArray()[0];
+      if (r) locs.push({ fid, idx, ver: Number(r.ver), key: String(r.key), off: Number(r.off), len: Number(r.len), fmt: Number(r.fmt) });
+    }
+    this.jChunks.clear();
+    this.jNodes.clear();
+    this.jLocs.clear();
+    return { ver: this.ver, fmt: this.fmt, nextFid: this.nextFid, chunks, nodes, deleted, locs };
+  }
+
+  /**
+   * Replay journal records (in order) on top of the current state, e.g. after restoring the last
+   * snapshot from object storage. Returns how many were applied.
+   */
+  applyJournal(records: JournalRecord[]): number {
+    if (!records.length) return 0;
+    const final = new Map<string, FsNode>();
+    for (const n of this.nodes.values()) final.set(n.path, { ...n });
+    let maxVer = this.ver;
+    let nextFid = this.nextFid;
+    this.tx(() => {
+      const sql = this.storage.sql;
+      for (const r of records) {
+        // Versions only advance per snapshot cut, so many records carry the same version for a
+        // chunk: the journal's order decides, later records win ties.
+        this.restoreChunks(r.chunks.map((c) => ({ ...c })), r.fmt, { replaceEqual: true });
+        for (const l of r.locs) {
+          const id = this.packId(l.key, 0);
+          sql.exec(
+            `INSERT OR REPLACE INTO fs_loc(fid, idx, ver, pack, off, len, fmt) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            l.fid, l.idx, l.ver, id, l.off, l.len, l.fmt,
+          );
+          sql.exec(`INSERT OR REPLACE INTO fs_alias(fid, idx, ver) VALUES (?, ?, ?)`, l.fid, l.idx, l.ver);
+          this.hasLocs = true;
+        }
+        for (const p of r.deleted) final.delete(p);
+        for (const n of r.nodes) final.set(n.path, { ...n });
+        maxVer = Math.max(maxVer, r.ver);
+        nextFid = Math.max(nextFid, r.nextFid);
+      }
+      this.nextFid = nextFid;
+      this.setMeta("nextFid", nextFid);
+      this.restoreNodes([...final.values()], maxVer);
+    });
+    return records.length;
   }
 
   // ---------------------------------------------------------------- tiering
@@ -740,6 +863,7 @@ export class DOStorageFS extends BaseFilesystem {
            ON CONFLICT(fid, idx) DO UPDATE SET ver=excluded.ver, data=excluded.data`,
           e.fid, e.idx, this.ver, isZero(e.data, len) ? EMPTY : this.encode(e.data.subarray(0, len)),
         );
+        if (this.journaling) this.jChunks.add(ckey(e.fid, e.idx));
         e.dirty = false;
         this.stats.chunkWrites++;
         this.noteChange();
@@ -884,7 +1008,7 @@ export class DOStorageFS extends BaseFilesystem {
    * Apply restored chunks: keeps the highest version per (fid, idx). Caller wraps in a transaction.
    * `fmt` is the chunk format the chunks were shipped in; they are converted if it differs.
    */
-  restoreChunks(chunks: CutChunk[], fmt = this.fmt) {
+  restoreChunks(chunks: CutChunk[], fmt = this.fmt, o: { replaceEqual?: boolean } = {}) {
     const sql = this.storage.sql;
     for (const c of chunks) {
       if (fmt !== this.fmt && c.data.length) {
@@ -897,8 +1021,9 @@ export class DOStorageFS extends BaseFilesystem {
       }
       sql.exec(
         `INSERT INTO fs_chunk(fid, idx, ver, data) VALUES (?, ?, ?, ?)
-         ON CONFLICT(fid, idx) DO UPDATE SET ver=excluded.ver, data=excluded.data WHERE excluded.ver > fs_chunk.ver`,
-        c.fid, c.idx, c.ver, c.data,
+         ON CONFLICT(fid, idx) DO UPDATE SET ver=excluded.ver, data=excluded.data
+         WHERE excluded.ver > fs_chunk.ver OR (? AND excluded.ver = fs_chunk.ver)`,
+        c.fid, c.idx, c.ver, c.data, o.replaceEqual ? 1 : 0,
       );
     }
   }
@@ -940,6 +1065,10 @@ export class DOStorageFS extends BaseFilesystem {
       this.setMeta("nextFid", this.nextFid);
       this.setMeta("ver", this.ver);
     });
+    // Restored state is already durable elsewhere: nothing to journal.
+    this.jChunks.clear();
+    this.jNodes.clear();
+    this.jLocs.clear();
   }
 
   /** Erase everything (used before a restore into a non-empty store). */
@@ -962,6 +1091,9 @@ export class DOStorageFS extends BaseFilesystem {
     this.windowTick.clear();
     this.misses.clear();
     this.load();
+    this.jChunks.clear();
+    this.jNodes.clear();
+    this.jLocs.clear();
   }
 
   // ---------------------------------------------------------------- PGlite Filesystem hooks
@@ -1100,6 +1232,7 @@ export class DOStorageFS extends BaseFilesystem {
         if (existing.fid === 0) {
           if ((this.children.get(to)?.size ?? 0) > 0) throw new FsError("ENOTEMPTY", `Directory not empty: ${to}`);
           this.storage.sql.exec(`DELETE FROM fs_node WHERE path=?`, to);
+          if (this.journaling) this.jNodes.add(to);
           this.dropNode(to);
         } else this.removeFile(existing);
       }
@@ -1110,6 +1243,7 @@ export class DOStorageFS extends BaseFilesystem {
         const newP = to + oldP.slice(from.length);
         const kids = this.children.get(oldP);
         this.storage.sql.exec(`DELETE FROM fs_node WHERE path=?`, oldP);
+        if (this.journaling) this.jNodes.add(oldP);
         this.nodes.delete(oldP);
         this.children.get(parentOf(oldP))?.delete(baseName(oldP));
         this.children.delete(oldP);
@@ -1128,6 +1262,7 @@ export class DOStorageFS extends BaseFilesystem {
     this.flush();
     this.noteChange();
     this.storage.sql.exec(`DELETE FROM fs_node WHERE path=?`, n.path);
+    if (this.journaling) this.jNodes.add(n.path);
     this.dropNode(n.path);
   }
 
@@ -1140,6 +1275,7 @@ export class DOStorageFS extends BaseFilesystem {
       this.storage.sql.exec(`DELETE FROM fs_alias WHERE fid=?`, n.fid);
     }
     this.storage.sql.exec(`DELETE FROM fs_node WHERE path=?`, n.path);
+    if (this.journaling) this.jNodes.add(n.path);
     this.dropCachedFile(n.fid);
     this.dropNode(n.path);
   }
@@ -1179,6 +1315,7 @@ export class DOStorageFS extends BaseFilesystem {
               newFid, this.ver, oldFid, i,
             );
             sql.exec(`INSERT OR REPLACE INTO fs_alias(fid, idx, ver) VALUES (?, ?, ?)`, newFid, i, this.ver);
+            if (this.journaling) this.jLocs.add(ckey(newFid, i));
             this.noteChange();
             continue;
           }
@@ -1209,6 +1346,7 @@ export class DOStorageFS extends BaseFilesystem {
              ON CONFLICT(fid, idx) DO UPDATE SET ver=excluded.ver, data=excluded.data`,
             n.fid, i, this.ver, new Uint8Array(0),
           );
+          if (this.journaling) this.jChunks.add(ckey(n.fid, i));
         }
       }
       // Zero the tail of the last surviving chunk. A remote-only tail keeps its old bytes past

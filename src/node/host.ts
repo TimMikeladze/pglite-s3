@@ -1,0 +1,212 @@
+import { PGlite } from "@electric-sql/pglite";
+import { join } from "node:path";
+import { mkdirSync } from "node:fs";
+import { TenantEngine, TENANT_RE, type EngineEnv } from "../engine/tenant-engine";
+import { S3Store, type BlobStore } from "../replication/blobstore";
+import { SdkS3Store } from "../aws/s3-express-store";
+import { routeRequest, type TenantApi } from "../server/worker";
+import { DEFAULT_POSTGRESQL_CONF } from "../config";
+import { bunSqliteStorage } from "./sqlite-storage";
+import { pickExtensions } from "./extensions";
+
+export interface HostEnv extends EngineEnv {
+  PGLITE_TOKEN?: string;
+  /** Directory for local SQLite files. Unset: in memory (a journal makes commits durable). */
+  PGLITE_DATA_DIR?: string;
+  /** Serve only this tenant (one host per tenant, e.g. one MicroVM each). */
+  PGLITE_HOST_TENANT?: string;
+  /** "1" inside a Lambda MicroVM: answer its lifecycle hooks (/run carries the tenant). */
+  PGLITE_MICROVM?: string;
+  /** Exit after this long without requests (the router starts a new host on demand). */
+  PGLITE_IDLE_EXIT_MS?: string;
+  /** Packs/indexes/HEAD bucket. With S3_ENDPOINT: any S3-compatible API; without: AWS via the SDK. */
+  S3_BUCKET?: string;
+  S3_ENDPOINT?: string;
+  S3_REGION?: string;
+  S3_ACCESS_KEY_ID?: string;
+  S3_SECRET_ACCESS_KEY?: string;
+  /** Journal bucket, e.g. an S3 Express One Zone directory bucket (`name--usw2-az1--x-s3`). */
+  S3_JOURNAL_BUCKET?: string;
+}
+
+export function storesFromEnv(env: HostEnv): { store: BlobStore | null; journalStore: BlobStore | null } {
+  if (!env.S3_BUCKET) return { store: null, journalStore: null };
+  const region = env.S3_REGION ?? process.env.AWS_REGION ?? "us-east-1";
+  const make = (bucket: string): BlobStore =>
+    env.S3_ENDPOINT
+      ? new S3Store({
+          endpoint: env.S3_ENDPOINT,
+          bucket,
+          region,
+          accessKeyId: env.S3_ACCESS_KEY_ID ?? "",
+          secretAccessKey: env.S3_SECRET_ACCESS_KEY ?? "",
+        })
+      : new SdkS3Store(bucket, { region });
+  const store = make(env.S3_BUCKET);
+  return { store, journalStore: env.S3_JOURNAL_BUCKET ? make(env.S3_JOURNAL_BUCKET) : store };
+}
+
+interface Slot {
+  engine: TenantEngine;
+  /** Set while an exclusive section runs: new calls wait for it (blockConcurrencyWhile). */
+  gate: Promise<void> | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  due: number;
+}
+
+const ENGINE_METHODS = [
+  "query", "exec", "transaction", "status", "replicate", "evict", "collectGarbage", "resetFromRemote", "destroy", "fork", "history",
+] as const;
+
+/**
+ * Hosts tenants in this process: one TenantEngine per tenant, local SQLite per tenant, timers
+ * for replication, and the same HTTP API as the Worker. With PGLITE_JOURNAL set, every commit is
+ * appended to S3 before it is acknowledged, so the local disk can be thrown away.
+ */
+export class TenantHost {
+  private slots = new Map<string, Slot>();
+  private lastRequest = Date.now();
+  private inflight = 0;
+  private idleTimer: ReturnType<typeof setInterval> | null = null;
+  readonly store: BlobStore | null;
+  readonly journalStore: BlobStore | null;
+
+  constructor(
+    readonly env: HostEnv,
+    stores?: { store: BlobStore | null; journalStore?: BlobStore | null },
+    private readonly onIdleExit?: () => void,
+  ) {
+    const s = stores ?? storesFromEnv(env);
+    this.store = s.store;
+    this.journalStore = s.journalStore ?? s.store;
+    if (env.PGLITE_DATA_DIR) mkdirSync(env.PGLITE_DATA_DIR, { recursive: true });
+    const idle = Number(env.PGLITE_IDLE_EXIT_MS ?? 0);
+    if (idle > 0) {
+      this.idleTimer = setInterval(() => {
+        if (this.inflight === 0 && Date.now() - this.lastRequest > idle) void this.shutdown().then(() => this.onIdleExit?.());
+      }, Math.min(idle, 1000));
+    }
+  }
+
+  private slot(tenant: string): Slot {
+    let s = this.slots.get(tenant);
+    if (s) return s;
+    const storage = bunSqliteStorage(this.env.PGLITE_DATA_DIR ? join(this.env.PGLITE_DATA_DIR, `${tenant}.sqlite`) : ":memory:");
+    const slot: Slot = { engine: undefined as unknown as TenantEngine, gate: null, timer: null, due: 0 };
+    slot.engine = new TenantEngine(
+      {
+        storage,
+        store: this.store,
+        journalStore: this.journalStore,
+        exclusive: async (fn) => {
+          while (slot.gate) await slot.gate;
+          const p = fn();
+          slot.gate = p.then(() => {}, () => {});
+          try {
+            return await p;
+          } finally {
+            slot.gate = null;
+          }
+        },
+        schedule: (ms) => {
+          const due = Date.now() + ms;
+          if (slot.timer && slot.due <= due) return;
+          if (slot.timer) clearTimeout(slot.timer);
+          slot.due = due;
+          slot.timer = setTimeout(async () => {
+            slot.timer = null;
+            while (slot.gate) await slot.gate;
+            await slot.engine.tick().catch((e) => console.error(`[pglite-s3 ${tenant}] tick failed`, e));
+          }, ms);
+        },
+        wipe: async () => {
+          if (slot.timer) clearTimeout(slot.timer);
+          slot.timer = null;
+          storage.dropAll();
+        },
+        createPg: (fs, extra) =>
+          PGlite.create({
+            fs,
+            postgresqlconf: [...DEFAULT_POSTGRESQL_CONF, ...extra],
+            extensions: pickExtensions(this.env.PGLITE_EXTENSIONS),
+          }),
+      },
+      this.env,
+    );
+    this.slots.set(tenant, slot);
+    return slot;
+  }
+
+  /** The tenant's API, with calls held back while an exclusive section runs. */
+  api(tenant: string): TenantApi {
+    const slot = this.slot(tenant);
+    const out: Record<string, unknown> = {};
+    for (const m of ENGINE_METHODS) {
+      out[m] = async (...args: unknown[]) => {
+        while (slot.gate) await slot.gate;
+        return (slot.engine as any)[m](...args);
+      };
+    }
+    return out as unknown as TenantApi;
+  }
+
+  fetch = async (req: Request): Promise<Response> => {
+    this.inflight++;
+    try {
+      return await this.handle(req);
+    } finally {
+      this.inflight--;
+      this.lastRequest = Date.now();
+    }
+  };
+
+  private handle = async (req: Request): Promise<Response> => {
+    const hook = /^\/aws\/lambda-microvms\/runtime\/v1\/([a-z]+)$/.exec(new URL(req.url).pathname);
+    if (hook && this.env.PGLITE_MICROVM === "1") return this.lifecycle(hook[1], req);
+    const only = this.env.PGLITE_HOST_TENANT;
+    const m = /^\/v1\/tenants\/([^/]+)\//.exec(new URL(req.url).pathname);
+    if (only && m && decodeURIComponent(m[1]) !== only) {
+      return Response.json({ error: { message: `this host serves tenant "${only}" only` } }, { status: 421 });
+    }
+    if (m && !TENANT_RE.test(decodeURIComponent(m[1]))) return Response.json({ error: { message: "invalid tenant id" } }, { status: 400 });
+    return routeRequest(req, this.env.PGLITE_TOKEN, (t) => this.api(t));
+  };
+
+  /**
+   * Lambda MicroVM lifecycle hooks. /run names the tenant (run-hook payload) and recovers it
+   * before the VM takes traffic; /validate (image build) boots a throwaway Postgres so the
+   * snapshot has PGlite's code paged in. Suspend/resume need nothing: every commit is already in
+   * the journal, and a host resumed after another took over is fenced on its next append.
+   */
+  private async lifecycle(hook: string, req: Request): Promise<Response> {
+    if (hook === "run") {
+      const body: any = await req.json().catch(() => ({}));
+      const tenant = (() => {
+        try {
+          return JSON.parse(body?.runHookPayload ?? "{}").tenant as string | undefined;
+        } catch {
+          return undefined;
+        }
+      })();
+      if (tenant) {
+        if (!TENANT_RE.test(tenant)) return Response.json({ error: "invalid tenant" }, { status: 400 });
+        this.env.PGLITE_HOST_TENANT = tenant;
+        const r = await this.api(tenant).query(tenant, "select 1");
+        if (!r.ok) return Response.json({ error: r.error }, { status: 500 });
+      }
+      return Response.json({ ok: true });
+    }
+    if (hook === "validate") {
+      const pg = await PGlite.create({ extensions: pickExtensions(this.env.PGLITE_EXTENSIONS) });
+      await pg.query("select 1");
+      await pg.close();
+    }
+    return Response.json({ ok: true });
+  }
+
+  /** Stop timers. Commits are already durable (journal) or local (data dir). */
+  async shutdown() {
+    if (this.idleTimer) clearInterval(this.idleTimer);
+    for (const s of this.slots.values()) if (s.timer) clearTimeout(s.timer);
+  }
+}

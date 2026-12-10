@@ -64,11 +64,22 @@ export function tenantStub(env: PgliteEnv, tenant: string): DurableObjectStub<Te
   return ns.get(ns.idFromName(tenant));
 }
 
-export async function handleRequest(req: Request, env: PgliteEnv): Promise<Response> {
+/** What a route needs from a tenant: the Durable Object stub, or an in-process TenantEngine. */
+export type TenantApi = Pick<
+  TenantDatabase,
+  "query" | "exec" | "transaction" | "status" | "replicate" | "evict" | "collectGarbage" | "resetFromRemote" | "destroy" | "fork" | "history"
+>;
+
+export function handleRequest(req: Request, env: PgliteEnv): Promise<Response> {
+  return routeRequest(req, env.PGLITE_TOKEN, (tenant) => tenantStub(env, tenant) as unknown as TenantApi);
+}
+
+/** The HTTP API over any tenant implementation (shared by the Worker and the Bun host). */
+export async function routeRequest(req: Request, secret: string | undefined, api: (tenant: string) => TenantApi): Promise<Response> {
   const url = new URL(req.url);
   if (url.pathname === "/healthz") return json({ ok: true });
 
-  if (!env.PGLITE_TOKEN) return json({ error: { message: "PGLITE_TOKEN is not configured" } }, 500);
+  if (!secret) return json({ error: { message: "PGLITE_TOKEN is not configured" } }, 500);
   const auth = req.headers.get("authorization") ?? "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   if (!token) return json({ error: { message: "unauthorized" } }, 401);
@@ -83,13 +94,13 @@ export async function handleRequest(req: Request, env: PgliteEnv): Promise<Respo
   }
   const action = m[2];
 
-  if (!(await safeEqual(token, env.PGLITE_TOKEN))) {
-    const scoped = token.startsWith("t1.") && (await safeEqual(token, await tenantToken(env.PGLITE_TOKEN, tenant)));
+  if (!(await safeEqual(token, secret))) {
+    const scoped = token.startsWith("t1.") && (await safeEqual(token, await tenantToken(secret, tenant)));
     if (!scoped) return json({ error: { message: "unauthorized" } }, 401);
     if (!TENANT_ROUTES.has(`${req.method} ${action}`))
       return json({ error: { message: `a tenant token cannot call ${req.method} ${action}` } }, 403);
   }
-  const stub = tenantStub(env, tenant);
+  const stub = api(tenant);
   let body: any = {};
   if (req.method === "POST") {
     try {

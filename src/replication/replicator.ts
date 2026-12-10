@@ -41,6 +41,8 @@ export interface Head {
   updatedAt: string;
   /** Set on a fork until its first rebase: where its inherited packs live, and its pin. */
   parent?: { prefix: string; hi: number; pins: string[] } | null;
+  /** With a commit journal: replay records from this segment on (records with ver > hi). */
+  journal?: { from: number } | null;
 }
 
 /** A version that can be forked from: the base or any delta still in HEAD. */
@@ -75,6 +77,8 @@ interface ShipState {
   /** Detach: foreign pack key -> copied key. */
   remap?: Record<string, string>;
   index?: string;
+  /** Journal segment to replay from once this cut is committed. */
+  journalFrom?: number;
 }
 
 interface RepState {
@@ -103,6 +107,11 @@ export interface ReplicatorOptions {
    * compressed at rest (tiered packs are not gzipped, so uncompressed chunks would ship ~8x larger).
    */
   tiering?: boolean;
+  /**
+   * With a commit journal: its current position (segment). Read when a cut starts and recorded
+   * in HEAD, so a restore knows where replay starts and the journal can be trimmed behind it.
+   */
+  journalPosition?: () => number;
   log?: (msg: string, extra?: Record<string, unknown>) => void;
 }
 
@@ -125,7 +134,8 @@ async function hashNodes(nodes: FsNode[]): Promise<string> {
 export class Replicator {
   readonly fs: DOStorageFS;
   readonly store: BlobStore;
-  readonly opts: Required<Omit<ReplicatorOptions, "log" | "tiering">> & Pick<ReplicatorOptions, "log" | "tiering">;
+  readonly opts: Required<Omit<ReplicatorOptions, "log" | "tiering" | "journalPosition">> &
+    Pick<ReplicatorOptions, "log" | "tiering" | "journalPosition">;
   private head: Head | null = null;
   private etag: string | null = null;
   private state: RepState;
@@ -254,6 +264,11 @@ export class Replicator {
     return true;
   }
 
+  /** The committed HEAD as last seen by this replicator (after open/restore/commit). */
+  get committed(): Head | null {
+    return this.head;
+  }
+
   /** Every cut in HEAD has a location index: the database can be restored lazily. */
   static indexed(head: Head) {
     return !!head.base?.index && head.deltas.every((d) => !!d.index);
@@ -378,7 +393,10 @@ export class Replicator {
           nodesKey = this.key("n", `${tag}.json.gz`);
           await this.store.put(nodesKey, await encodeNodes(cut.nodes));
         }
-        ship = { kind, lo, hi: cut.hi, cursor: { phase: 0, fid: -1, idx: -1 }, packs: [], bytes: 0, nodes: nodesKey, nodesHash, tiered, detach };
+        ship = {
+          kind, lo, hi: cut.hi, cursor: { phase: 0, fid: -1, idx: -1 }, packs: [], bytes: 0, nodes: nodesKey, nodesHash, tiered, detach,
+          journalFrom: this.opts.journalPosition?.(),
+        };
         this.state.ship = ship;
         this.save();
         this.log("cut", { kind, lo, hi: cut.hi });
@@ -463,13 +481,14 @@ export class Replicator {
     const prev = this.head;
     const now = new Date().toISOString();
     const index = ship.index ? { index: ship.index } : {};
+    const journal = ship.journalFrom !== undefined ? { journal: { from: ship.journalFrom } } : {};
     let next: Head;
     if (ship.kind === "base" || !prev) {
       const packs = [...ship.packs, ...(ship.refPacks ?? []).filter((k) => !ship.packs.includes(k))];
       next = {
         v: 1, epoch: prev?.epoch ?? 1, writer: this.opts.writerId, hi: ship.hi, nodes: ship.nodes,
         base: { hi: ship.hi, packs, bytes: ship.bytes + (ship.refBytes ?? 0), nodes: ship.nodes, at: now, ...index },
-        deltas: [], deltaBytes: 0, updatedAt: now, parent: null,
+        deltas: [], deltaBytes: 0, updatedAt: now, parent: null, ...journal,
       };
       // A fork's base may still refer to data owned by the database it was forked from: keep the
       // pins on those owners (they only ever shrink, so they are rewritten after the commit).
@@ -485,7 +504,7 @@ export class Replicator {
       next = {
         ...prev, hi: ship.hi, nodes: ship.nodes, writer: this.opts.writerId, updatedAt: now,
         deltas: [...prev.deltas, { lo: ship.lo, hi: ship.hi, packs: ship.packs, bytes: ship.bytes, nodes: ship.nodes, at: now, ...index }],
-        deltaBytes: prev.deltaBytes + ship.bytes,
+        deltaBytes: prev.deltaBytes + ship.bytes, ...journal,
       };
     }
     const etag = await this.putHead(next, this.etag ? { ifMatch: this.etag } : { ifNoneMatch: "*" });
@@ -584,7 +603,7 @@ export class Replicator {
     const all = await this.store.list(this.opts.prefix + "/");
     const now = Date.now();
     const dead = all
-      .filter((o) => !o.key.startsWith(this.key("pins") + "/"))
+      .filter((o) => !o.key.startsWith(this.key("pins") + "/") && !o.key.startsWith(this.key("j") + "/"))
       .filter((o) => !live.has(o.key) && !pinned.has(o.key) && now - o.lastModified >= minAgeMs)
       .map((o) => o.key);
     if (dead.length) await this.store.delete(dead);

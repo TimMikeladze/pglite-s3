@@ -7,6 +7,11 @@ import { AwsClient } from "aws4fetch";
  */
 export interface BlobStore {
   get(key: string): Promise<{ body: Uint8Array; etag: string } | null>;
+  /**
+   * Append to an object only if its current size is exactly `offset` (0 creates it). False when
+   * the precondition fails. Only S3 Express One Zone supports this; optional.
+   */
+  append?(key: string, offset: number, body: Uint8Array): Promise<boolean>;
   /** Bytes [offset, offset + length) of an object, or null if it does not exist. */
   getRange(key: string, offset: number, length: number): Promise<Uint8Array | null>;
   /** Returns the new etag, or null when the precondition failed. */
@@ -190,6 +195,23 @@ export class MemoryStore implements BlobStore {
     this.hook?.("get", key);
     const o = this.objects.get(key);
     return o ? { body: o.body.slice(), etag: o.etag } : null;
+  }
+
+  /** Emulates S3 Express One Zone appends (WriteOffsetBytes). Enabled with `appendable`. */
+  appendable = false;
+  get append() {
+    if (!this.appendable) return undefined;
+    return async (key: string, offset: number, body: Uint8Array) => {
+      this.ops.put++;
+      this.hook?.("put", key);
+      const cur = this.objects.get(key);
+      if ((cur?.body.length ?? 0) !== offset || (!cur && offset !== 0)) return false;
+      const next = new Uint8Array(offset + body.length);
+      if (cur) next.set(cur.body);
+      next.set(body, offset);
+      this.objects.set(key, { body: next, etag: `"${++this.n}"`, lastModified: Date.now() });
+      return true;
+    };
   }
 
   async getRange(key: string, offset: number, length: number) {

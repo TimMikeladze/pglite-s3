@@ -52,5 +52,9 @@
     "drizzle-orm": {
       "optional": true
     }
+  },
+  "optionalDependencies": {
+    "@aws-sdk/client-lambda-microvms": "^3.1188.0",
+    "@aws-sdk/client-s3": "^3.1188.0"
   }
 }
