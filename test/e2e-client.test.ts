@@ -94,3 +94,34 @@ test.skipIf(!up)("destroy removes the tenant everywhere", async () => {
   // a fresh database comes up empty (nothing restored from the bucket)
   await expect(t.query(`select * from x`)).rejects.toMatchObject({ code: "42P01" });
 }, 120_000);
+
+test.skipIf(!up)("fork over HTTP: isolation, point-in-time, destroy guards, detach", async () => {
+  const id = `fk-${Date.now()}`;
+  const main = client.tenant(id);
+  await main.exec(`create table t(id int primary key, v text); insert into t values (1,'a');`);
+  await main.replicate();
+  await main.exec(`insert into t values (2,'b');`);
+  // fork the current state (includes the unreplicated write)
+  const dev = await main.fork(`${id}-dev`);
+  expect((await dev.query<{ v: string }>(`select string_agg(v, ',' order by id) v from t`)).rows[0].v).toBe("a,b");
+  await dev.exec(`insert into t values (3,'dev')`);
+  expect((await main.query<{ c: number }>(`select count(*)::int c from t`)).rows[0].c).toBe(2);
+  // point in time: first version had only 'a'
+  const h = await main.history();
+  expect(h.forks).toEqual([`${id}-dev`]);
+  const old = await main.fork(`${id}-old`, { at: h.versions[0].hi });
+  expect((await old.query<{ v: string }>(`select string_agg(v, ',' order by id) v from t`)).rows[0].v).toBe("a");
+  // fork target must be new; bad version rejected
+  await expect(main.fork(`${id}-dev`)).rejects.toMatchObject({ status: 409 });
+  await expect(main.fork(`${id}-x`, { at: 987654321 })).rejects.toMatchObject({ status: 409 });
+  // parent with live forks can't be destroyed
+  await expect(main.destroy()).rejects.toMatchObject({ status: 409 });
+  // destroying one fork releases its pin; detaching the other releases its pin
+  await old.destroy();
+  await dev.replicate({ base: true });
+  expect((await main.history()).forks).toEqual([]);
+  await main.destroy();
+  // the detached fork is fully independent
+  expect((await dev.query<{ v: string }>(`select string_agg(v, ',' order by id) v from t`)).rows[0].v).toBe("a,b,dev");
+  await dev.destroy();
+}, 300_000);

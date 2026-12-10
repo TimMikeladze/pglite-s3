@@ -1,5 +1,5 @@
-import type { QueryResult, RowMode, Statement, TenantStatus, RpcError } from "../types";
-export type { QueryResult, RowMode, Statement, TenantStatus, RpcError } from "../types";
+import type { QueryResult, RowMode, Statement, TenantStatus, RpcError, ForkResult, History } from "../types";
+export type { QueryResult, RowMode, Statement, TenantStatus, RpcError, ForkResult, History } from "../types";
 
 export interface ClientOptions {
   /** Base URL of the deployed Worker, e.g. https://pglite.example.workers.dev */
@@ -15,6 +15,7 @@ export class PgliteS3Error extends Error {
   hint?: string;
   position?: string;
   fenced?: boolean;
+  conflict?: boolean;
   status: number;
   constructor(status: number, e: RpcError) {
     super(e.message);
@@ -71,6 +72,20 @@ export class TenantClient {
 
   collectGarbage(opts: { minAgeMs?: number } = {}) {
     return this.call<{ deleted: number }>("POST", "gc", opts);
+  }
+
+  /**
+   * Fork this tenant into `to`. Data is shared by reference, so it is fast regardless of size;
+   * the fork loads its data on first query. `at` picks a version from history().
+   */
+  async fork(to: string, opts: { at?: number } = {}) {
+    const r = await this.call<ForkResult>("POST", "fork", { to, at: opts.at });
+    return Object.assign(new TenantClient(this.o, r.tenant), { version: r.version });
+  }
+
+  /** Versions that can be forked from, and forks that currently share this tenant's data. */
+  history() {
+    return this.call<History>("GET", "history");
   }
 
   /** Permanently delete this tenant (local storage + bucket objects). */

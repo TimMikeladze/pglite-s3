@@ -6,7 +6,7 @@ import { installWasmShim } from "../wasm/shim";
 import { bundledExtensions } from "../wasm/extensions";
 import { DOStorageFS } from "../fs/do-storage-fs";
 import { fromDurableObjectStorage } from "../fs/storage";
-import { Replicator, FencedError } from "../replication/replicator";
+import { Replicator, FencedError, ForkError, forkDatabase, type Head } from "../replication/replicator";
 import { R2Store, S3Store, type BlobStore, type R2BucketLike } from "../replication/blobstore";
 import { DEFAULT_POSTGRESQL_CONF, INITIAL_MEMORY } from "../config";
 import { DRIVER_PARSERS } from "./parsers";
@@ -44,6 +44,8 @@ export interface PgliteEnv {
 
 const TENANT_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 
+const prefixFor = (env: PgliteEnv, tenant: string) => `${(env.PGLITE_PREFIX ?? "tenants").replace(/\/+$/, "")}/${tenant}`;
+
 export function storeFromEnv(env: PgliteEnv): BlobStore | null {
   if (env.BUCKET) return new R2Store(env.BUCKET);
   if (env.S3_ENDPOINT && env.S3_BUCKET && env.S3_ACCESS_KEY_ID && env.S3_SECRET_ACCESS_KEY) {
@@ -65,6 +67,7 @@ const errorOf = (e: any) => ({
   hint: e?.hint as string | undefined,
   position: e?.position as string | undefined,
   fenced: e instanceof FencedError || e?.name === "FencedError" || undefined,
+  conflict: e instanceof ForkError || e?.name === "ForkError" || undefined,
 });
 
 const toResult = (r: Results<any>): QueryResult => ({
@@ -105,7 +108,7 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
       if (!bound) fs.putMeta("tenant", tenant);
       const store = storeFromEnv(this.env);
       if (store) {
-        const prefix = `${(this.env.PGLITE_PREFIX ?? "tenants").replace(/\/+$/, "")}/${tenant}`;
+        const prefix = prefixFor(this.env, tenant);
         this.rep = new Replicator(fs, store, {
           prefix,
           packBytes: 2 * 2 ** 20,
@@ -284,6 +287,38 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
   }
 
   /**
+   * Fork this tenant into a new one (`to`), sharing data by reference. `at` picks a version from
+   * history(); default is the current state, which is replicated first so the fork includes
+   * every write acknowledged so far.
+   */
+  fork(tenant: string, to: string, opts: { at?: number } = {}) {
+    return this.run(async () => {
+      if (!TENANT_RE.test(to)) throw new Error(`invalid tenant id "${to}"`);
+      if (to === tenant) throw new ForkError("cannot fork a tenant onto itself");
+      await this.ensureStorage(tenant);
+      if (!this.rep) throw new Error("forking needs replication (set BUCKET or S3_* bindings)");
+      if (this.fencedReason ?? this.rep.fenced) throw new FencedError(`database is fenced: ${this.fencedReason ?? this.rep.fenced}`);
+      if (opts.at === undefined) {
+        await this.pg?.syncToFs();
+        for (let i = 0; i < 10_000 && (this.rep.pending || this.rep.status().shipping); i++) {
+          await this.rep.step({ budgetMs: 25_000 });
+        }
+      }
+      const r = await forkDatabase(this.rep.store, { fromPrefix: prefixFor(this.env, tenant), toPrefix: prefixFor(this.env, to), at: opts.at });
+      return { tenant: to, from: tenant, version: r.hi };
+    });
+  }
+
+  /** Versions of this tenant that can be forked from (point-in-time), oldest first. */
+  history(tenant: string) {
+    return this.run(async () => {
+      await this.ensureStorage(tenant);
+      if (!this.rep) throw new Error("history needs replication (set BUCKET or S3_* bindings)");
+      return { versions: await this.rep.history(), forks: await this.rep.listForks() };
+    });
+  }
+
+  /**
    * Permanently delete this tenant: local storage and every object under its bucket prefix.
    * `confirm` must equal the tenant id.
    */
@@ -296,7 +331,18 @@ export class TenantDatabase extends DurableObject<PgliteEnv> {
       let deleted = 0;
       const store = storeFromEnv(this.env);
       if (store) {
-        const prefix = `${(this.env.PGLITE_PREFIX ?? "tenants").replace(/\/+$/, "")}/${tenant}/`;
+        const prefix = `${prefixFor(this.env, tenant)}/`;
+        const forks = (await store.list(`${prefix}pins/`)).map((o) => o.key.slice(`${prefix}pins/`.length).replace(/\.json$/, ""));
+        if (forks.length) {
+          throw new ForkError(
+            `refusing to destroy: forks still read this database's data (${forks.join(", ")}). ` +
+              `Destroy them, or detach each with POST /replicate { "base": true }.`,
+          );
+        }
+        // If this database is itself a fork, release the pins it holds on its sources.
+        const headObj = await store.get(`${prefix}HEAD`);
+        const pins = headObj ? ((JSON.parse(new TextDecoder().decode(headObj.body)) as Head).parent?.pins ?? []) : [];
+        if (pins.length) await store.delete(pins);
         const keys = (await store.list(prefix)).map((o) => o.key);
         // HEAD first: once it is gone the tenant no longer exists (a fresh object will not restore
         // it). If we crash before the rest is deleted, the leftovers are unreferenced garbage.

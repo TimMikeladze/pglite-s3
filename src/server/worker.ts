@@ -12,10 +12,12 @@ import type { RpcResult } from "../types";
  *   POST /v1/tenants/:tenant/gc           { minAgeMs? }                  -> { deleted }
  *   POST /v1/tenants/:tenant/reset-from-remote                           -> replication status
  *   POST /v1/tenants/:tenant/destroy      { confirm: <tenant> }          -> { destroyed, objectsDeleted }
+ *   POST /v1/tenants/:tenant/fork         { to, at? }                    -> { tenant, from, version }
+ *   GET  /v1/tenants/:tenant/history                                     -> { versions, forks }
  *   GET  /healthz
  *
  * Errors: { error: { message, code?, detail?, hint?, position?, fenced? } } with 400 (SQL),
- * 401 (auth), 404, 409 (fenced) or 500.
+ * 401 (auth), 404, 409 (fenced, or a conflict such as an existing fork target) or 500.
  */
 
 const json = (body: unknown, status = 200) =>
@@ -32,7 +34,7 @@ async function safeEqual(a: string, b: string) {
 
 function reply<T>(r: RpcResult<T>) {
   if (r.ok) return json(r.result);
-  const status = r.error.fenced ? 409 : r.error.code ? 400 : /invalid tenant|holds tenant|refusing to destroy/.test(r.error.message) ? 400 : 500;
+  const status = r.error.fenced || r.error.conflict ? 409 : r.error.code ? 400 : /invalid tenant|holds tenant|refusing to destroy/.test(r.error.message) ? 400 : 500;
   return json({ error: r.error }, status);
 }
 
@@ -95,6 +97,13 @@ export async function handleRequest(req: Request, env: PgliteEnv): Promise<Respo
         return reply(await stub.resetFromRemote(tenant));
       case "POST destroy":
         return reply(await stub.destroy(tenant, need("confirm")));
+      case "POST fork": {
+        const at = body.at === undefined || body.at === null ? undefined : Number(body.at);
+        if (at !== undefined && !Number.isInteger(at)) return json({ error: { message: `"at" must be a version number from /history` } }, 400);
+        return reply(await stub.fork(tenant, need("to"), { at }));
+      }
+      case "GET history":
+        return reply(await stub.history(tenant));
       default:
         return json({ error: { message: `unknown route ${req.method} ${action}` } }, 404);
     }

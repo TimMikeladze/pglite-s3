@@ -26,6 +26,9 @@ Vercel / any app ──HTTP──▶ Worker (auth, routing) ──RPC──▶ D
 - **Continuous backup to R2/S3.** Changes ship ~2s after commit as compressed, immutable packs; periodic base
   snapshots compact the chain. If an object's local storage is lost, the next request restores it from the
   bucket automatically (tested: wipe → restore → identical checksum).
+- **Branching.** Fork any tenant, now or at any version still in its history, in a few object writes
+  regardless of size: the fork points at the parent's packs instead of copying them. Use it for preview
+  environments, risky migrations, or recovering from a bad write.
 - **Fencing.** HEAD is written with conditional writes (`If-Match`). A new owner bumps the epoch; a stale or
   zombie writer can never commit, and its objects are namespaced so it cannot overwrite live data.
 - **Stock PGlite, no fork.** A build step precompiles every WASM blob PGlite would compile at runtime (Workers
@@ -84,7 +87,7 @@ const rows = await dbFor("acme").select().from(schema.users);
 
 Plain SQL: `client.tenant("acme").query("select * from t where id = $1", [1])`, `.exec(sql)`,
 `.transaction([{ sql, params }, ...])` (atomic, one round trip), `.status()`, `.replicate({ base })`,
-`.destroy()`.
+`.destroy()`, `.fork(to, { at })`, `.history()`.
 
 The client is published as compiled ESM (`npm run build:client`, run automatically on install from git), so
 Next.js on Vercel can import it without `transpilePackages`.
@@ -105,7 +108,9 @@ All routes need `Authorization: Bearer <PGLITE_TOKEN>`; tenant ids match `[a-zA-
 | `POST /v1/tenants/:t/replicate` | `{ base? }` | ship now (optionally a full base) |
 | `POST /v1/tenants/:t/gc` | `{ minAgeMs? }` | delete unreferenced objects |
 | `POST /v1/tenants/:t/reset-from-remote` | | discard local state, restore from bucket |
-| `POST /v1/tenants/:t/destroy` | `{ confirm: "<tenant>" }` | delete the tenant locally and in the bucket |
+| `POST /v1/tenants/:t/destroy` | `{ confirm: "<tenant>" }` | delete the tenant locally and in the bucket (409 while forks depend on it) |
+| `POST /v1/tenants/:t/fork` | `{ to, at? }` | `{ tenant, from, version }`; 409 if `to` exists |
+| `GET /v1/tenants/:t/history` | | versions you can fork from, and live forks |
 
 Errors: `{ error: { message, code?, detail?, hint?, position?, fenced? } }` — 400 SQL error, 401, 404,
 409 fenced, 500.
@@ -126,6 +131,27 @@ orphaned chunks). A first `initdb` that was interrupted is detected and redone. 
 at startup the tenant keeps serving from local storage and replication retries; only an *empty* object
 (which must restore) fails. A conditional HEAD write whose response was lost is re-checked, so client
 retries never cause a false fence. A fenced writer closes its open cut so it stops paying copy-on-write.
+
+**Branching** (`forkDatabase` in `src/replication/replicator.ts`).
+
+```ts
+const main = client.tenant("acme");
+const preview = await main.fork("acme-pr-142");              // current state
+const { versions } = await main.history();                   // [{ hi, kind, at }, ...]
+const before = await main.fork("acme-before-import", { at: versions[3].hi });
+```
+
+A fork is a new HEAD under its own prefix that lists the parent's base and delta packs up to the chosen
+version. Nothing is copied; the fork's Durable Object restores from those packs on its first query and
+writes its own changes under its own prefix. To keep the shared packs alive, the fork writes a pin into
+every database it borrows from (`<parent>/pins/<fork>.json`, grandparents included for a fork of a fork),
+and every deletion path honors pins. A fork detaches on its first full snapshot (`replicate({ base: true })`,
+or automatically when its deltas outgrow the base), which drops its pins. Destroying a fork releases its
+pins; destroying a tenant that still has forks is refused.
+
+Point-in-time forks can use any version in `history()`: the base and every delta since. History is trimmed
+when a new base is taken (when deltas grow past the base's size), so how far back you can go depends on
+write volume.
 
 **Replication** (`src/replication/`). Each flush stamps chunks with a version counter. A *cut* freezes
 `(lo, hi]`; chunks overwritten while a cut is being shipped are first copied aside (copy-on-write), so a cut is
@@ -156,7 +182,9 @@ PGlite's filesystem during startup. `pglite.wasm`'s imported memory minimum is p
   cut is open because overwritten chunks are copied aside.
 - Replication lag is ~2s by default. Losing Durable Object storage *and* the last second of changes is the
   worst case; committed data is durable in Durable Object storage before the response is sent.
-- Restore time grows with database size (500MB-class databases: seconds to tens of seconds).
+- Restore time grows with database size (500MB-class databases: seconds to tens of seconds). That
+  includes a fork's first query, which restores the shared data into the new object.
+- Point-in-time history only reaches back to the last full snapshot.
 - Cold boot ~1–2s per tenant (WASM instantiate + Postgres startup); objects stay warm between requests.
 - Verified in local workerd (wrangler dev), Bun, and against an S3 emulator (moto). Not yet verified on a
   real Cloudflare deploy — in particular, local workerd does not enforce the 128MB isolate limit.

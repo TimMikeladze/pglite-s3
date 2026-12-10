@@ -184,7 +184,11 @@ test("node table is not re-uploaded when only data changed", async () => {
   await pg.exec(`update t set v = 'z' where id = 1`);
   await drain(rep);
   const nodeFiles = [...store.objects.keys()].filter((k) => k.startsWith("t/nodes/n/"));
-  expect(nodeFiles.length).toBe(1); // older ones are GC'd or reused
+  const h = head(store, "t/nodes");
+  const versions = 1 + h.deltas.length;
+  expect(nodeFiles.length).toBeLessThan(versions); // unchanged structure reuses the previous table
+  const referenced = new Set([h.nodes, h.base!.nodes, ...h.deltas.map((d) => d.nodes)]);
+  expect(nodeFiles.every((k) => referenced.has(k))).toBe(true); // every kept table is a forkable version
   const r = await restoreInto(store, "t/nodes");
   expect((await r.pg.query<{ v: string }>(`select v from t where id = 1`)).rows[0].v).toBe("z");
 }, 300_000);

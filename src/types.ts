@@ -23,6 +23,8 @@ export interface RpcError {
   hint?: string;
   position?: string;
   fenced?: boolean;
+  /** The request conflicts with existing state (fork target exists, live forks, ...). */
+  conflict?: boolean;
 }
 
 export type RpcResult<T> = { ok: true; result: T } | { ok: false; error: RpcError };
@@ -37,4 +39,15 @@ export interface TenantStatus {
   fs: { flushes: number; chunkReads: number; chunkWrites: number; cacheHits: number };
   fenced: string | null;
   replication: Record<string, unknown> | null;
+}
+
+export interface ForkResult {
+  tenant: string;
+  from: string;
+  version: number;
+}
+
+export interface History {
+  versions: { hi: number; kind: "base" | "delta"; at: string | null }[];
+  forks: string[];
 }

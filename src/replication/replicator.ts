@@ -15,6 +15,10 @@ import { decodeNodes, decodePack, encodeNodes, encodePack } from "./pack";
  *
  * Fencing: opening a replicator bumps HEAD.epoch with a conditional write; every commit is
  * conditional on the HEAD etag. A second writer (or a zombie) can never commit.
+ *
+ * Forks: a fork is a new prefix whose HEAD points at the parent's packs (no copying). The parent
+ * keeps those packs alive via a pin object, <parent>/pins/<child>.json, which every deletion
+ * honors. A fork's own commits go under its own prefix; its first rebase drops the pin.
  */
 
 export interface Head {
@@ -23,10 +27,25 @@ export interface Head {
   writer: string;
   hi: number;
   nodes: string;
-  base: { hi: number; packs: string[]; bytes: number } | null;
-  deltas: { lo: number; hi: number; packs: string[]; bytes: number }[];
+  base: { hi: number; packs: string[]; bytes: number; nodes?: string; at?: string } | null;
+  deltas: { lo: number; hi: number; packs: string[]; bytes: number; nodes?: string; at?: string }[];
   deltaBytes: number;
   updatedAt: string;
+  /** Set on a fork until its first rebase: where its inherited packs live, and its pin. */
+  parent?: { prefix: string; hi: number; pins: string[] } | null;
+}
+
+/** A version that can be forked from: the base or any delta still in HEAD. */
+export interface HistoryPoint {
+  hi: number;
+  kind: "base" | "delta";
+  at: string | null;
+}
+
+interface Pin {
+  child: string;
+  keys: string[];
+  createdAt: string;
 }
 
 interface ShipState {
@@ -327,11 +346,12 @@ export class Replicator {
       ship.kind === "base" || !prev
         ? {
             v: 1, epoch: prev?.epoch ?? 1, writer: this.opts.writerId, hi: ship.hi, nodes: ship.nodes,
-            base: { hi: ship.hi, packs: ship.packs, bytes: ship.bytes }, deltas: [], deltaBytes: 0, updatedAt: now,
+            base: { hi: ship.hi, packs: ship.packs, bytes: ship.bytes, nodes: ship.nodes, at: now },
+            deltas: [], deltaBytes: 0, updatedAt: now, parent: null,
           }
         : {
             ...prev, hi: ship.hi, nodes: ship.nodes, writer: this.opts.writerId, updatedAt: now,
-            deltas: [...prev.deltas, { lo: ship.lo, hi: ship.hi, packs: ship.packs, bytes: ship.bytes }],
+            deltas: [...prev.deltas, { lo: ship.lo, hi: ship.hi, packs: ship.packs, bytes: ship.bytes, nodes: ship.nodes, at: now }],
             deltaBytes: prev.deltaBytes + ship.bytes,
           };
     const etag = await this.putHead(next, this.etag ? { ifMatch: this.etag } : { ifNoneMatch: "*" });
@@ -341,34 +361,173 @@ export class Replicator {
     this.finishCommitLocally(ship);
     this.log("commit", { kind: ship.kind, hi: ship.hi, packs: ship.packs.length, bytes: ship.bytes });
 
-    // Garbage: everything the new HEAD no longer references.
-    const garbage: string[] = [];
-    if (prev && prev.nodes !== next.nodes) garbage.push(prev.nodes);
+    // Garbage: on a rebase, the whole previous chain. Deltas keep their node tables so that
+    // any version in HEAD can be forked from.
     if (ship.kind === "base" && prev) {
-      garbage.push(...(prev.base?.packs ?? []), ...prev.deltas.flatMap((d) => d.packs));
-    }
-    if (garbage.length) {
+      const old = new Set<string>([
+        prev.nodes,
+        ...(prev.base?.packs ?? []),
+        ...(prev.base?.nodes ? [prev.base.nodes] : []),
+        ...prev.deltas.flatMap((d) => [...d.packs, ...(d.nodes ? [d.nodes] : [])]),
+      ]);
+      old.delete(next.nodes);
       try {
-        await this.store.delete(garbage);
+        await this.deleteUnpinned([...old]);
+        // A fork that rebased no longer needs its parent's packs.
+        if (prev.parent?.pins?.length) await this.store.delete(prev.parent.pins);
       } catch (e) {
         this.log("gc failed (orphans are harmless; run collectGarbage later)", { error: String(e) });
       }
     }
   }
 
+  private async pinnedKeys(): Promise<Set<string>> {
+    const pinned = new Set<string>();
+    for (const o of await this.store.list(this.key("pins") + "/")) {
+      const got = await this.store.get(o.key);
+      if (!got) continue;
+      try {
+        for (const k of (JSON.parse(new TextDecoder().decode(got.body)) as Pin).keys) pinned.add(k);
+      } catch {
+        // unreadable pin: be conservative and keep everything this round
+        throw new Error(`unreadable pin ${o.key}`);
+      }
+    }
+    return pinned;
+  }
+
+  /** Delete keys under our own prefix that no fork has pinned. Never touches other prefixes. */
+  private async deleteUnpinned(keys: string[]) {
+    const own = keys.filter((k) => k.startsWith(this.opts.prefix + "/") && !k.startsWith(this.key("pins") + "/"));
+    if (!own.length) return;
+    const pinned = await this.pinnedKeys();
+    const dead = own.filter((k) => !pinned.has(k));
+    if (dead.length) await this.store.delete(dead);
+  }
+
+  /** Forks that currently pin this database's objects. */
+  async listForks(): Promise<string[]> {
+    return (await this.store.list(this.key("pins") + "/")).map((o) => o.key.slice(this.key("pins").length + 1).replace(/\.json$/, ""));
+  }
+
+  /** Versions that can be forked from, oldest first. */
+  async history(): Promise<HistoryPoint[]> {
+    const { head } = await this.readHead();
+    if (!head) return [];
+    const out: HistoryPoint[] = [];
+    if (head.base) out.push({ hi: head.base.hi, kind: "base", at: head.base.at ?? null });
+    for (const d of head.deltas) out.push({ hi: d.hi, kind: "delta", at: d.at ?? null });
+    return out;
+  }
+
   /** Delete objects under the prefix that HEAD does not reference (e.g. from crashed ships). */
   async collectGarbage({ minAgeMs = 60 * 60 * 1000 } = {}) {
     const { head } = await this.readHead();
     if (!head) return { deleted: 0 };
-    const live = new Set([this.key("HEAD"), head.nodes, ...(head.base?.packs ?? []), ...head.deltas.flatMap((d) => d.packs)]);
+    const live = new Set([
+      this.key("HEAD"), head.nodes,
+      ...(head.base?.packs ?? []), ...(head.base?.nodes ? [head.base.nodes] : []),
+      ...head.deltas.flatMap((d) => [...d.packs, ...(d.nodes ? [d.nodes] : [])]),
+    ]);
     if (this.state.ship) {
       live.add(this.state.ship.nodes);
       for (const p of this.state.ship.packs) live.add(p);
     }
+    const pinned = await this.pinnedKeys();
     const all = await this.store.list(this.opts.prefix + "/");
     const now = Date.now();
-    const dead = all.filter((o) => !live.has(o.key) && now - o.lastModified >= minAgeMs).map((o) => o.key);
+    const dead = all
+      .filter((o) => !o.key.startsWith(this.key("pins") + "/"))
+      .filter((o) => !live.has(o.key) && !pinned.has(o.key) && now - o.lastModified >= minAgeMs)
+      .map((o) => o.key);
     if (dead.length) await this.store.delete(dead);
     return { deleted: dead.length };
   }
+}
+
+/** The database prefix that owns an object key (`tenants/acme/d/…` → `tenants/acme`). */
+export const ownerOf = (key: string) => key.replace(/\/(?:b|d|n)\/[^]*$/, "");
+
+export class ForkError extends Error {
+  constructor(msg: string) {
+    super(msg);
+    this.name = "ForkError";
+  }
+}
+
+/**
+ * Fork a database by reference: write a HEAD for `toPrefix` that points at the source's packs
+ * as of version `at` (default: latest committed). Nothing is copied. The source (and, for a
+ * fork of a fork, every database whose packs are referenced) gets a pin so its garbage
+ * collection keeps those packs until the fork rebases or is destroyed.
+ */
+export async function forkDatabase(
+  store: BlobStore,
+  o: { fromPrefix: string; toPrefix: string; at?: number },
+): Promise<{ hi: number; pins: string[] }> {
+  const from = o.fromPrefix.replace(/\/+$/, "");
+  const to = o.toPrefix.replace(/\/+$/, "");
+  if (from === to) throw new ForkError("cannot fork a database onto itself");
+  const childName = to.split("/").pop()!;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const got = await store.get(`${from}/HEAD`);
+    if (!got) throw new ForkError(`source has no committed data yet (${from}/HEAD missing)`);
+    const head = JSON.parse(new TextDecoder().decode(got.body)) as Head;
+    if (!head.base) throw new ForkError("source has no base snapshot yet");
+    const at = o.at ?? head.hi;
+    let deltas: Head["deltas"];
+    let nodes: string | undefined;
+    if (at === head.base.hi) {
+      deltas = [];
+      nodes = head.base.nodes ?? (at === head.hi ? head.nodes : undefined);
+    } else {
+      const i = head.deltas.findIndex((d) => d.hi === at);
+      if (i < 0) {
+        const points = [head.base.hi, ...head.deltas.map((d) => d.hi)].join(", ");
+        throw new ForkError(`version ${at} is not in the source's history (available: ${points})`);
+      }
+      deltas = head.deltas.slice(0, i + 1);
+      nodes = deltas[i].nodes ?? (at === head.hi ? head.nodes : undefined);
+    }
+    if (!nodes) throw new ForkError(`version ${at} predates per-version file tables; fork the latest version instead`);
+
+    // Pin every referenced key in the database that owns it.
+    const keys = [...head.base.packs, ...deltas.flatMap((d) => d.packs), nodes];
+    const byOwner = new Map<string, string[]>();
+    for (const k of keys) {
+      const owner = ownerOf(k);
+      if (!byOwner.has(owner)) byOwner.set(owner, []);
+      byOwner.get(owner)!.push(k);
+    }
+    const pins: string[] = [];
+    for (const [owner, ks] of byOwner) {
+      const pinKey = `${owner}/pins/${childName}.json`;
+      const pin: Pin = { child: to, keys: ks, createdAt: new Date().toISOString() };
+      await store.put(pinKey, new TextEncoder().encode(JSON.stringify(pin)));
+      pins.push(pinKey);
+    }
+
+    // If the source rebased while we pinned, its GC may already have deleted what we pinned. Retry.
+    const again = await store.get(`${from}/HEAD`);
+    const now = again ? (JSON.parse(new TextDecoder().decode(again.body)) as Head) : null;
+    if (!now || now.base?.hi !== head.base.hi || (now.base?.packs ?? []).join() !== head.base.packs.join()) {
+      await store.delete(pins);
+      continue;
+    }
+
+    const child: Head = {
+      v: 1, epoch: 1, writer: "fork", hi: at, nodes,
+      base: { ...head.base }, deltas,
+      deltaBytes: deltas.reduce((n, d) => n + d.bytes, 0),
+      updatedAt: new Date().toISOString(),
+      parent: { prefix: from, hi: at, pins },
+    };
+    const etag = await store.put(`${to}/HEAD`, new TextEncoder().encode(JSON.stringify(child)), { ifNoneMatch: "*" });
+    if (!etag) {
+      await store.delete(pins);
+      throw new ForkError(`target ${to} already exists`);
+    }
+    return { hi: at, pins };
+  }
+  throw new ForkError("source kept rebasing during the fork; try again");
 }
