@@ -218,7 +218,36 @@ export class Replicator {
 
   /** Does object storage already hold this database? */
   async remoteExists() {
-    return (await this.readHead()).head !== null;
+    // A HEAD without a base is a claim marker (see claim()): nothing to restore yet.
+    return !!(await this.readHead()).head?.base;
+  }
+
+  /**
+   * Take the database over *before* restoring it (hosts with a commit journal): bump HEAD's epoch,
+   * or create an empty HEAD if no snapshot exists yet. From then on the previous owner can no
+   * longer commit snapshots. That matters because each host numbers versions on its own: a late
+   * snapshot from the old owner could otherwise carry versions above the new owner's journal
+   * records, and recovery would skip those records as covered. Resets local replication state:
+   * call it right before restoring into empty local storage.
+   */
+  async claim(): Promise<Head> {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const { head, etag } = await this.readHead();
+      const now = new Date().toISOString();
+      const next: Head = head
+        ? { ...head, epoch: head.epoch + 1, writer: this.opts.writerId, updatedAt: now }
+        : { v: 1, epoch: 1, writer: this.opts.writerId, hi: 0, nodes: "", base: null, deltas: [], deltaBytes: 0, updatedAt: now, parent: null };
+      const newEtag = await this.putHead(next, head ? { ifMatch: etag! } : { ifNoneMatch: "*" });
+      if (!newEtag) continue;
+      this.head = next;
+      this.etag = newEtag;
+      this.state = { lastHi: 0, ship: null, fenced: null };
+      if (this.fs.openCut) this.fs.endCut();
+      this.save();
+      this.opened = true;
+      return next;
+    }
+    throw new Error("could not claim HEAD: it keeps changing");
   }
 
   /**
@@ -227,7 +256,7 @@ export class Replicator {
    */
   async restore(o: { lazy?: boolean } = {}): Promise<boolean> {
     const { head, etag } = await this.readHead();
-    if (!head) return false;
+    if (!head?.base) return false;
     const t0 = Date.now();
     if (Replicator.indexed(head)) {
       await this.restoreIndexed(head, o.lazy ?? false);
@@ -548,7 +577,7 @@ export class Replicator {
       ...(h.base?.nodes ? [h.base.nodes] : []),
       ...(h.base?.index ? [h.base.index] : []),
       ...h.deltas.flatMap((d) => [...d.packs, ...(d.nodes ? [d.nodes] : []), ...(d.index ? [d.index] : [])]),
-    ];
+    ].filter(Boolean);
   }
 
   /** Keys in `h` owned by other databases, grouped by owner. */

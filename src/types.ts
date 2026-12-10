@@ -43,6 +43,8 @@ export interface TenantStatus {
   fs: { flushes: number; chunkReads: number; chunkWrites: number; cacheHits: number };
   fenced: string | null;
   replication: Record<string, unknown> | null;
+  /** Commit journal (hosts without durable local storage), or null. */
+  journal: { mode: string; segment: number; appends: number; bytes: number; avgAppendMs: number | null; backlog: number } | null;
   /** Local vs object-storage placement of data (null when replication is not configured). */
   tiering: {
     localMaxBytes: number;

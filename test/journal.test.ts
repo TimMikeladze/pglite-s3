@@ -36,7 +36,8 @@ for (const mode of ["append", "objects"] as const) {
     await ok(a.api("acme").exec("acme", `create table t(id int primary key, v text); insert into t select g, md5(g::text) from generate_series(1, 2000) g;`));
     for (let i = 0; i < 5; i++) await ok(a.api("acme").query("acme", `insert into t values ($1, 'x')`, [100000 + i]));
     const want = await sum(a, "acme");
-    expect(store.objects.has("tenants/acme/HEAD")).toBe(false);
+    // No snapshot yet: HEAD is only the claim marker (no base).
+    expect(JSON.parse(new TextDecoder().decode(store.objects.get("tenants/acme/HEAD")!.body)).base).toBeNull();
     expect(segments(store, "tenants/acme").length).toBeGreaterThan(0);
 
     // A new host with an empty disk: rebuilds from the journal alone.
@@ -126,4 +127,97 @@ test("journal + tiering: evict, restart elsewhere, data intact", async () => {
   expect((await rows(b, "big", `select v from t where id = 777`))[0].v).toBe("cold-write");
   await a.shutdown();
   await b.shutdown();
+}, 300_000);
+
+test("after a takeover the old host cannot commit a snapshot (it would carry versions from its own counter)", async () => {
+  const store = new MemoryStore();
+  store.appendable = true;
+  const a = host(store);
+  await ok(a.api("acme").exec("acme", `create table t(id int primary key, v text); insert into t values (1, 'a1');`));
+  // Push A's version counter well ahead with several snapshots, then leave a change unshipped.
+  for (let i = 0; i < 5; i++) {
+    await ok(a.api("acme").query("acme", `update t set v = 'a${i}' where id = 1`));
+    await ok(a.api("acme").replicate("acme"));
+  }
+  await ok(a.api("acme").query("acme", `insert into t values (2, 'a-unshipped')`));
+  // B takes over (its counter starts from A's last snapshot). Its first HEAD write hits a network
+  // error: it must not serve writes until it has claimed HEAD, or A could still publish.
+  let armed = true;
+  store.hook = (op, key) => {
+    if (armed && op === "put" && key.endsWith("/HEAD")) {
+      armed = false;
+      throw new Error("network error");
+    }
+  };
+  const b = host(store);
+  const first = await b.api("acme").query("acme", `insert into t values (3, 'b')`);
+  if (!first.ok) await ok(b.api("acme").query("acme", `insert into t values (3, 'b')`));
+  store.hook = undefined;
+  // A must not be able to publish a snapshot now.
+  const late = await a.api("acme").replicate("acme");
+  expect(late.ok).toBe(false);
+  expect(!late.ok && late.error.fenced).toBe(true);
+  await ok(b.api("acme").query("acme", `insert into t values (4, 'b2')`));
+  const c = host(store);
+  expect((await rows(c, "acme", `select string_agg(id::text, ',' order by id) v from t`))[0].v).toBe("1,2,3,4");
+  for (const h of [a, b, c]) await h.shutdown();
+}, 300_000);
+
+test("an append whose response was lost does not fence the host", async () => {
+  const store = new MemoryStore();
+  store.appendable = true;
+  const a = host(store);
+  await ok(a.api("acme").exec("acme", `create table t(id int primary key, v text);`));
+  // Next append lands but the caller sees a network error.
+  const realAppend = store.append!;
+  let armed = true;
+  Object.defineProperty(store, "append", {
+    get: () => async (key: string, offset: number, body: Uint8Array) => {
+      const r = await realAppend(key, offset, body);
+      if (armed && r) {
+        armed = false;
+        throw new Error("socket hang up");
+      }
+      return r;
+    },
+  });
+  const first = await a.api("acme").query("acme", `insert into t values (1, 'x')`);
+  expect(first.ok).toBe(false); // unknown outcome for the client...
+  await ok(a.api("acme").query("acme", `insert into t values (2, 'y')`)); // ...but the host is not fenced
+  const b = host(store);
+  expect((await rows(b, "acme", `select count(*)::int c from t`))[0].c).toBe(2);
+  await a.shutdown();
+  await b.shutdown();
+}, 300_000);
+
+test("objects mode: hundreds of records replay in order", async () => {
+  const store = new MemoryStore();
+  const a = host(store, { PGLITE_JOURNAL: "objects" });
+  await ok(a.api("acme").exec("acme", `create table t(id int primary key, v int);  insert into t values (1, 0);`));
+  for (let i = 1; i <= 300; i++) await ok(a.api("acme").query("acme", `update t set v = $1 where id = 1`, [i]));
+  expect(segments(store, "tenants/acme").length).toBeGreaterThan(300);
+  const b = host(store, { PGLITE_JOURNAL: "objects" });
+  expect((await rows(b, "acme", `select v from t where id = 1`))[0].v).toBe(300);
+  await a.shutdown();
+  await b.shutdown();
+}, 300_000);
+
+test("exec on cold data: one BEGIN..COMMIT block replays by itself; a partly committed one does not", async () => {
+  const store = new MemoryStore();
+  store.appendable = true;
+  const a = host(store, { PGLITE_LOCAL_MAX_MB: "1" });
+  await ok(
+    a.api("acme").exec("acme", `create table t(id int primary key, v text);
+      insert into t select g, md5(g::text) || repeat(md5((g*3)::text), 5) from generate_series(1, 40000) g;
+      create table log(id serial primary key, note text);`),
+  );
+  await ok(a.api("acme").evict("acme"));
+  const r = await a.api("acme").exec("acme", `BEGIN; update t set v = 'w' where id = 12345; insert into log(note) values ('one'); COMMIT;`);
+  expect(r.ok).toBe(true);
+  expect((await rows(a, "acme", `select count(*)::int c from log`))[0].c).toBe(1);
+  await ok(a.api("acme").evict("acme"));
+  const p = await a.api("acme").exec("acme", `insert into log(note) values ('two'); COMMIT; select count(*) from t where v like 'a%';`);
+  if (!p.ok) expect(p.error.message).toMatch(/stay committed/);
+  expect((await rows(a, "acme", `select count(*)::int c from log where note = 'two'`))[0].c).toBe(1);
+  await a.shutdown();
 }, 300_000);

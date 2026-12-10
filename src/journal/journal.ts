@@ -35,7 +35,7 @@ export interface JournalOptions {
   writerId: string;
   /** Append mode: roll to a new segment after this many appends. Default 4096 (S3 caps parts at 10,000). */
   segmentRecords?: number;
-  /** Append mode: roll after this many bytes. Default 256MB. */
+  /** Append mode: roll after this many bytes. Default 64MB (bounds memory during recovery). */
   segmentBytes?: number;
   log?: (msg: string, extra?: Record<string, unknown>) => void;
 }
@@ -78,9 +78,10 @@ function* frames(bytes: Uint8Array): Generator<{ type: number; body: Uint8Array 
 }
 
 /** Binary form of a record: magic | u32 header length | header JSON | chunk bytes. */
-export function encodeRecord(r: JournalRecord): Uint8Array {
+export function encodeRecord(r: JournalRecord, writer = ""): Uint8Array {
   const header = new TextEncoder().encode(
     JSON.stringify({
+      w: writer,
       ver: r.ver, fmt: r.fmt, nextFid: r.nextFid, nodes: r.nodes, deleted: r.deleted, locs: r.locs,
       chunks: r.chunks.map((c) => [c.fid, c.idx, c.ver, c.data.length]),
     }),
@@ -128,7 +129,7 @@ export class Journal {
 
   constructor(store: BlobStore, opts: JournalOptions) {
     this.store = store;
-    this.o = { segmentRecords: 4096, segmentBytes: 256 * 2 ** 20, ...opts, prefix: opts.prefix.replace(/\/+$/, "") };
+    this.o = { segmentRecords: 4096, segmentBytes: 64 * 2 ** 20, ...opts, prefix: opts.prefix.replace(/\/+$/, "") };
     if (this.o.mode === "append" && !store.append) throw new Error("journal: append mode needs a store with append (S3 Express One Zone)");
   }
 
@@ -152,11 +153,12 @@ export class Journal {
   }
 
   /**
-   * Read every record from segment `from` on, then seal the log for this writer. Returns the
-   * records in order (callers skip those covered by their snapshot).
+   * Read every record from segment `from` on, then seal the log for this writer. Records are
+   * handed to `apply` in order, one segment at a time (so memory stays bounded however long the
+   * log is); callers skip those covered by their snapshot. Returns how many records were read.
    */
-  async open(from = 0): Promise<JournalRecord[]> {
-    const records: JournalRecord[] = [];
+  async open(from = 0, apply: (records: JournalRecord[]) => void = () => {}): Promise<number> {
+    let total = 0;
     // A fresh read each time (open() may be called again, e.g. to rebuild a stale local copy).
     this.seg = -1;
     this.size = 0;
@@ -166,17 +168,29 @@ export class Journal {
       const all = await this.segments();
       // Read from `from`, but always at least the last segment: appends continue there.
       const start = all.length ? Math.min(from, all[all.length - 1]) : from;
-      for (const s of all.filter((x) => x >= Math.max(start, this.seg))) {
-        const obj = await this.store.get(this.key(s));
-        if (!obj) continue; // trimmed meanwhile
-        const skip = s === this.seg ? this.size : 0; // already read on a previous attempt
-        if (s !== this.seg) this.count = 0;
-        for (const f of frames(obj.body.subarray(skip))) {
-          this.count++;
-          if (f.type === T_RECORD && s >= from) records.push(decodeRecord(f.body));
+      const todo = all.filter((x) => x >= Math.max(start, this.seg));
+      // Fetch a few segments ahead (one object per record in objects mode), apply in order.
+      const ahead = this.o.mode === "objects" ? 16 : 2;
+      for (let i = 0; i < todo.length; i += ahead) {
+        const batch = todo.slice(i, i + ahead);
+        const objs = await Promise.all(batch.map((s) => this.store.get(this.key(s))));
+        for (const [k, s] of batch.entries()) {
+          const obj = objs[k];
+          if (!obj) continue; // trimmed meanwhile
+          const skip = s === this.seg ? this.size : 0; // already read on a previous attempt
+          if (s !== this.seg) this.count = 0;
+          const records: JournalRecord[] = [];
+          for (const f of frames(obj.body.subarray(skip))) {
+            this.count++;
+            if (f.type === T_RECORD && s >= from) records.push(decodeRecord(f.body));
+          }
+          this.seg = s;
+          this.size = obj.body.length;
+          if (records.length) {
+            apply(records);
+            total += records.length;
+          }
         }
-        this.seg = s;
-        this.size = obj.body.length;
       }
       this.endBeforeSeal = { seg: this.seg, size: this.size };
       // Seal. If someone appended meanwhile, read what they wrote and try again.
@@ -184,8 +198,8 @@ export class Journal {
       if (await this.tryAppend(seal)) {
         this.opened = true;
         this.fenced = null;
-        this.o.log?.("journal opened", { segment: this.seg, records: records.length });
-        return records;
+        this.o.log?.("journal opened", { segment: this.seg, records: total });
+        return total;
       }
     }
     throw new Error("journal: could not seal the log (another writer keeps appending)");
@@ -209,7 +223,7 @@ export class Journal {
     if (this.fenced) throw new FencedError(this.fenced);
     if (!this.opened) throw new Error("journal: open() first");
     const t0 = Date.now();
-    const f = frame(T_RECORD, encodeRecord(r));
+    const f = frame(T_RECORD, encodeRecord(r, this.o.writerId));
     if (!(await this.tryAppend(f))) {
       this.fenced = "another writer opened the journal";
       throw new FencedError(this.fenced);
@@ -217,6 +231,17 @@ export class Journal {
     this.stats.appends++;
     this.stats.bytes += f.length;
     this.stats.ms += Date.now() - t0;
+  }
+
+  /**
+   * Did this exact frame land at `offset`? An append whose response was lost looks, on retry, like
+   * someone else wrote first; frames are unique (they carry the writer id), so compare bytes.
+   */
+  private async landed(key: string, offset: number, f: Uint8Array) {
+    const got = await this.store.getRange(key, offset, f.length).catch(() => null);
+    if (!got || got.length !== f.length) return false;
+    for (let i = 0; i < f.length; i++) if (got[i] !== f[i]) return false;
+    return true;
   }
 
   /** Append a frame with compare-and-swap semantics. False: someone else wrote first. */
@@ -231,16 +256,16 @@ export class Journal {
       // Create-if-absent. Append mode uses an append at offset 0 (works on directory buckets,
       // where If-None-Match is not documented); objects mode uses If-None-Match.
       const ok =
-        this.o.mode === "append"
+        (this.o.mode === "append"
           ? await this.store.append!(this.key(next), 0, f)
-          : !!(await this.store.put(this.key(next), f, { ifNoneMatch: "*" }));
+          : !!(await this.store.put(this.key(next), f, { ifNoneMatch: "*" }))) || (await this.landed(this.key(next), 0, f));
       if (!ok) return false;
       this.seg = next;
       this.size = f.length;
       this.count = 1;
       return true;
     }
-    const ok = await this.store.append!(this.key(this.seg), this.size, f);
+    const ok = (await this.store.append!(this.key(this.seg), this.size, f)) || (await this.landed(this.key(this.seg), this.size, f));
     if (!ok) return false;
     this.size += f.length;
     this.count++;

@@ -81,11 +81,20 @@ const MB = 2 ** 20;
  * Multi-statement SQL that controls transactions cannot be re-run blindly after a fault. Matches
  * statements that start with a transaction keyword (not CASE ... END inside an expression).
  */
-const TX_CONTROL = /(^|;)\s*(begin|commit|end|rollback|abort|savepoint|release|prepare\s+transaction|start\s+transaction)\b/i;
+const TX_CONTROL = /(^|;)\s*(begin|commit|end|rollback|abort|savepoint|release|prepare\s+transaction|start\s+transaction)\b/gi;
 
-class RetryableError extends Error {
-  retryable = true;
+/**
+ * Can this exec be run again after a fault? Yes without transaction control (it runs as one
+ * implicit transaction), and yes for exactly one BEGIN ... COMMIT block around everything (the
+ * fault aborts it, and it is rolled back). Anything else may have committed part of itself.
+ */
+export function replayable(sql: string): boolean {
+  const ctl = [...sql.matchAll(TX_CONTROL)].map((m) => m[2].toLowerCase().replace(/\s+/g, " "));
+  if (!ctl.length) return true;
+  const body = sql.replace(/;\s*$/, "");
+  return ctl.length === 2 && /^(begin|start transaction)$/.test(ctl[0]) && /^(commit|end)$/.test(ctl[1]) && /\b(commit|end)\s*$/i.test(body) && /^\s*(begin|start\s+transaction)\b/i.test(sql);
 }
+
 
 export const TENANT_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 
@@ -99,7 +108,6 @@ const errorOf = (e: any) => ({
   hint: e?.hint as string | undefined,
   position: e?.position as string | undefined,
   fenced: e instanceof FencedError || e?.name === "FencedError" || undefined,
-  retryable: e instanceof RetryableError || undefined,
   conflict: ((e instanceof ForkError || e?.name === "ForkError") && e.status !== 400) || undefined,
   invalid: ((e instanceof ForkError || e?.name === "ForkError") && e.status === 400) || undefined,
 });
@@ -222,34 +230,49 @@ export class TenantEngine {
    */
   private async recoverWithJournal(fs: DOStorageFS, tenant: string) {
     const j = this.journal!;
+    const rep = this.rep!;
     if (!fs.isEmpty()) {
       const raw = fs.getMeta("journal_at");
       const at = raw ? (JSON.parse(String(raw)) as { seg: number; size: number }) : { seg: -1, size: 0 };
-      await j.open(Math.max(0, at.seg));
+      await j.open(Math.max(0, at.seg)); // this host wrote everything after `at`, if anything
       if (j.endBeforeSeal.seg === at.seg && j.endBeforeSeal.size === at.size) {
-        fs.putMeta("journal_at", JSON.stringify(j.end));
-        fs.enableJournal();
-        return;
+        try {
+          await rep.open();
+          fs.putMeta("journal_at", JSON.stringify(j.end));
+          fs.enableJournal();
+          return;
+        } catch (e) {
+          if (!(e instanceof FencedError)) throw e;
+          // Another host committed a snapshot meanwhile: rebuild below.
+        }
       }
       console.warn(`[pglite-s3 ${tenant}] another host wrote since this local copy: rebuilding it`);
       fs.wipe();
       fs.putMeta("tenant", tenant);
     }
+    // Claim HEAD first, so the previous owner can no longer commit snapshots; then restore the
+    // snapshot; then read and seal the journal. Records the previous owner appends until the seal
+    // are replayed too; after it, its appends fail.
+    const head = await rep.claim();
     let hi = 0;
     let from = 0;
-    if (await this.rep!.remoteExists()) {
+    if (head.base) {
       await this.restoreFromRemote(fs, tenant);
-      const h = this.rep!.committed!;
-      hi = h.hi;
-      from = h.journal?.from ?? 0;
+      hi = rep.committed!.hi;
+      from = rep.committed!.journal?.from ?? 0;
     }
-    const records = (await j.open(from)).filter((r) => r.ver > hi);
-    if (records.length) {
+    let replayed = 0;
+    await j.open(from, (batch) => {
+      const records = batch.filter((r) => r.ver > hi);
+      if (!records.length) return;
       fs.applyJournal(records);
+      replayed += records.length;
+    });
+    if (replayed) {
       fs.putMeta("tenant", tenant);
       fs.putMeta("pg_ready", 1);
     }
-    console.log(`[pglite-s3 ${tenant}] recovered`, { snapshot: hi, replayed: records.length });
+    console.log(`[pglite-s3 ${tenant}] recovered`, { snapshot: hi, replayed });
     fs.putMeta("journal_at", JSON.stringify(j.end));
     fs.enableJournal();
   }
@@ -388,7 +411,11 @@ export class TenantEngine {
         if (!misses.length || !this.tier || attempt >= 200) throw e;
         await this.tier.fetchMisses(misses);
         if (o.replay === false) {
-          throw new RetryableError(`${String((e as any)?.message ?? e)} (cold data was fetched from object storage; send the request again)`);
+          // Not safe to resend blindly: part of it may have committed before the fault.
+          throw new Error(
+            `${String((e as any)?.message ?? e)} (cold data has now been fetched; statements before the failure that committed ` +
+              `stay committed, so check before sending the request again)`,
+          );
         }
       } finally {
         this.active--;
@@ -519,7 +546,8 @@ export class TenantEngine {
   exec(tenant: string, sql: string) {
     // A multi-statement string runs as one implicit transaction unless it has its own
     // transaction control; only then is replaying it after a fault unsafe.
-    const replay = !TX_CONTROL.test(sql);
+    const replay = replayable(sql);
+    const hasTxControl = [...sql.matchAll(TX_CONTROL)].length > 0;
     return this.run(() =>
       this.withFaults(
         tenant,
@@ -528,7 +556,7 @@ export class TenantEngine {
             return (await pg.exec(sql, { parsers: DRIVER_PARSERS })).map(toResult);
           } catch (e) {
             // An error inside an explicit BEGIN leaves the session in an aborted transaction.
-            if (!replay) await pg.exec("ROLLBACK").catch(() => {});
+            if (hasTxControl) await pg.exec("ROLLBACK").catch(() => {});
             throw e;
           }
         },
@@ -568,6 +596,16 @@ export class TenantEngine {
         fs: this.fs!.stats,
         fenced: this.fencedReason ?? this.rep?.fenced ?? null,
         replication: this.rep ? this.rep.status() : null,
+        journal: this.journal
+          ? {
+              mode: this.journal.o.mode,
+              segment: this.journal.end.seg,
+              appends: this.journal.stats.appends,
+              bytes: this.journal.stats.bytes,
+              avgAppendMs: this.journal.stats.appends ? Math.round(this.journal.stats.ms / this.journal.stats.appends) : null,
+              backlog: this.jBacklog.length,
+            }
+          : null,
         tiering: this.rep && fetch
           ? {
               localMaxBytes: this.localMaxBytes,

@@ -47,6 +47,17 @@ export class TenantClient {
   constructor(private o: ClientOptions, readonly tenant: string) {}
 
   private async call<T>(method: "GET" | "POST", action: string, body?: unknown): Promise<T> {
+    try {
+      return await this.callOnce<T>(method, action, body);
+    } catch (e) {
+      // "retryable" means the server did not run the request and it is safe to send again (cold
+      // data was fetched meanwhile): retry once.
+      if (e instanceof PgliteS3Error && e.retryable) return this.callOnce<T>(method, action, body);
+      throw e;
+    }
+  }
+
+  private async callOnce<T>(method: "GET" | "POST", action: string, body?: unknown): Promise<T> {
     const f = this.o.fetch ?? fetch;
     const timeout = this.o.timeoutMs ?? 60_000;
     let res: Response;

@@ -22,7 +22,7 @@ import type { RpcResult } from "../types";
  *
  * Errors: { error: { message, code?, detail?, hint?, position?, fenced? } } with 400 (SQL),
  * 401 (auth), 404, 409 (fenced, or a conflict such as an existing fork target), 503 with
- * retryable: true (cold data was fetched while running a multi-statement exec; send it again)
+ * retryable: true (the request did not run and is safe to send again; the client does so once)
  * or 500.
  */
 

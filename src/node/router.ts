@@ -74,7 +74,15 @@ export class Router {
   async owner(tenant: string, replace?: HostRef): Promise<Owner> {
     if (!replace) {
       const c = this.cache.get(tenant);
-      if (c && !this.tooOld(c.ref)) return c;
+      if (c && !this.tooOld(c.ref)) {
+        // Replace hosts nearing their maximum age in the background, before a request has to
+        // wait for one. The new host seals the journal before it is registered, so requests still
+        // in flight on the old one can no longer commit: resending them to the new one is safe.
+        if (this.tooOld(c.ref, 0.9) && !this.starting.has(tenant)) {
+          void this.owner(tenant, c.ref).catch((e) => this.log("background replacement failed", { tenant, error: String(e) }));
+        }
+        return c;
+      }
     }
     const inflight = this.starting.get(tenant);
     if (inflight) return inflight;
@@ -111,9 +119,9 @@ export class Router {
     return p;
   }
 
-  private tooOld(ref: HostRef) {
+  private tooOld(ref: HostRef, fraction = 1) {
     const max = this.o.spawner.maxAgeMs;
-    return max !== undefined && Date.now() - ref.startedAt > max;
+    return max !== undefined && Date.now() - ref.startedAt > max * fraction;
   }
 
   private async authorized(req: Request, tenant: string) {

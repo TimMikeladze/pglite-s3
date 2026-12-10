@@ -92,8 +92,10 @@ each flush, the changes are appended to `<prefix>/<tenant>/j/` in S3 before the 
   acknowledge another write. *Objects mode* does the same on any S3 with one object per record
   and `If-None-Match`.
 - Concurrent requests share appends (group commit). Snapshots still ship in the background; the
-  journal is trimmed behind them. Recovery is: lazy restore of the last snapshot, replay of the
-  journal tail, seal.
+  journal is trimmed behind them. Taking a tenant over is: claim HEAD (so the old host can no
+  longer publish snapshots), lazy restore of the last snapshot, replay of the journal tail one
+  segment at a time, seal. An append whose response was lost is recognized on retry (frames
+  carry the writer id), so it never fences the host that made it.
 - A **router** (`bun src/node/main.ts router`) keeps a tenant → host registry in S3 and starts one
   host per tenant on demand: a Lambda MicroVM on AWS (idle VMs suspend and cost storage only), or
   a local process. Dead, expired (MicroVMs live 8 hours) or fenced hosts are replaced.
@@ -164,9 +166,8 @@ Two kinds of token:
 | `POST /v1/tenants/:t/fork` | `{ to, at? }` | `{ tenant, from, version }`; 409 if `to` exists |
 | `GET /v1/tenants/:t/history` | | versions you can fork from, and live forks |
 
-Errors: `{ error: { message, code?, detail?, hint?, position?, fenced?, retryable? } }` — 400 SQL error,
-401, 404, 409 fenced, 503 `retryable` (an `exec` with its own `BEGIN`/`COMMIT` hit cold data; the data is
-now local, send it again), 500.
+Errors: `{ error: { message, code?, detail?, hint?, position?, fenced? } }` — 400 SQL error, 401, 404,
+409 fenced, 500.
 
 Other Workers can skip HTTP and call the Durable Object over RPC: `tenantStub(env, id).query(id, sql, params)`.
 
@@ -269,9 +270,10 @@ PGlite's filesystem during startup. `pglite.wasm`'s imported memory minimum is p
   cold scan retries a handful of times while readahead widens. Every fetch is an R2 class B operation.
 - Eviction shuts Postgres down; the next request boots it again (~1–2s). With an 8GB watermark and
   eviction down to 6GB, that happens once per ~2GB of new local data.
-- An `exec` that contains its own `BEGIN`/`COMMIT` is not replayed after a fault (replaying could apply its
-  committed part twice); it returns 503 `retryable` instead. Single statements, `exec` without transaction
-  control, and `transaction([...])` retry by themselves.
+- Statements that hit cold data are re-run by the server: single statements, `transaction([...])`,
+  `exec` without transaction control, and `exec` that is one `BEGIN ... COMMIT` block. An `exec` that
+  mixes committed and uncommitted parts (`...; COMMIT; ...`) is not re-run, since that could apply its
+  committed part twice; it fails with a message saying so.
 - No interactive transactions over HTTP (Drizzle's `pg-proxy` has none either); use `transaction([...])`.
 - A Durable Object does not serve requests while an alarm runs, so replication runs in short slices; while a
   large base snapshot ships, queries can wait up to ~one slice (~0.3–1s locally). Writes are slower while a
