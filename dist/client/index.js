@@ -37,6 +37,18 @@ export class TenantClient {
         this.tenant = tenant;
     }
     async call(method, action, body) {
+        try {
+            return await this.callOnce(method, action, body);
+        }
+        catch (e) {
+            // "retryable" means the server did not run the request and it is safe to send again (cold
+            // data was fetched meanwhile): retry once.
+            if (e instanceof PgliteS3Error && e.retryable)
+                return this.callOnce(method, action, body);
+            throw e;
+        }
+    }
+    async callOnce(method, action, body) {
         const f = this.o.fetch ?? fetch;
         const timeout = this.o.timeoutMs ?? 60_000;
         let res;

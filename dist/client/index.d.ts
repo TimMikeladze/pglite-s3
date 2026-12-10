@@ -33,6 +33,7 @@ export declare class TenantClient {
     readonly tenant: string;
     constructor(o: ClientOptions, tenant: string);
     private call;
+    private callOnce;
     query<T = Record<string, unknown>>(sql: string, params?: unknown[], opts?: {
         rowMode?: RowMode;
     }): Promise<QueryResult<T>>;
