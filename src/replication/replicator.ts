@@ -205,8 +205,8 @@ export class Replicator {
         const key = packs[next++];
         const obj = await this.store.get(key);
         if (!obj) throw new Error(`restore: missing pack ${key} referenced by HEAD`);
-        const cs = await decodePack(obj.body);
-        this.fs.storage.transactionSync(() => this.fs.restoreChunks(cs));
+        const { fmt, chunks: cs } = await decodePack(obj.body);
+        this.fs.storage.transactionSync(() => this.fs.restoreChunks(cs, fmt));
         chunks += cs.length;
       }
     };
@@ -318,7 +318,8 @@ export class Replicator {
         if (Date.now() - t0 > budgetMs) return { more: true };
         const { chunks, next } = this.fs.readCut(ship.cursor, this.opts.packBytes);
         if (chunks.length) {
-          const { bytes, raw } = await encodePack(chunks);
+          // Chunks already compressed at rest gain little from gzip; skip it to save CPU.
+          const { bytes, raw } = await encodePack(chunks, { fmt: this.fs.chunkFormat, gzip: !this.fs.codec });
           const tag = `${pad(ship.hi)}-${this.opts.writerId.slice(0, 8)}`;
           const key = this.key(ship.kind === "base" ? "b" : "d", tag, `${ship.packs.length.toString().padStart(6, "0")}.pack`);
           await this.store.put(key, bytes);

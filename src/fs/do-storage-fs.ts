@@ -1,5 +1,6 @@
 import { BaseFilesystem, ERRNO_CODES, type FsStats } from "@electric-sql/pglite/basefs";
 import { blob, type SyncStorage } from "./storage";
+import { decodeChunkInto, encodeChunk, TAG_RAW, type ChunkCodec } from "./codec";
 
 /**
  * A PGlite filesystem that keeps PGDATA in SQLite (Cloudflare Durable Object storage),
@@ -54,7 +55,7 @@ export interface CutChunk {
   fid: number;
   idx: number;
   ver: number;
-  data: Uint8Array; // trimmed to the chunk's logical length; empty = zeros/tombstone
+  data: Uint8Array; // stored form (see codec.ts); empty = zeros/tombstone
 }
 
 export interface DOStorageFSOptions {
@@ -64,16 +65,28 @@ export interface DOStorageFSOptions {
   maxDirtyBytes?: number;
   /** Called after every flush that persisted changes. */
   onFlush?: () => void;
+  /** Compress chunks at rest (e.g. createZstdCodec()). Can be added to an existing database. */
+  codec?: ChunkCodec;
+  /**
+   * EXPERIMENTAL tiering hook. When a chunk is absent locally and `tier.isRemote(fid, idx)` says
+   * it lives elsewhere, the read fails with EIO and the miss is recorded (see takeMisses()). The
+   * caller fetches the chunks asynchronously, installs them with installChunks(), and retries.
+   */
+  tier?: { isRemote(fid: number, idx: number): boolean };
   debug?: boolean;
 }
 
+const EIO = 29; // Emscripten errno for EIO
+
 class FsError extends Error {
   code: number;
-  constructor(code: keyof typeof ERRNO_CODES, message: string) {
+  constructor(code: keyof typeof ERRNO_CODES | "EIO", message: string) {
     super(message);
-    this.code = ERRNO_CODES[code];
+    this.code = code === "EIO" ? EIO : ERRNO_CODES[code];
   }
 }
+
+export class ChunkMiss extends Error {}
 
 const norm = (p: string): string => {
   const parts = p.split("/").filter((s) => s && s !== ".");
@@ -110,6 +123,11 @@ export class DOStorageFS extends BaseFilesystem {
   private readonly cacheLimit: number;
   private readonly dirtyLimit: number;
   private readonly onFlush?: () => void;
+  readonly codec?: ChunkCodec;
+  private readonly tier?: { isRemote(fid: number, idx: number): boolean };
+  private misses = new Map<number, { fid: number; idx: number }>();
+  /** Stored chunk format: 1 = raw (legacy), 2 = tagged (raw or compressed). */
+  private fmt = 2;
   stats = { flushes: 0, chunkReads: 0, chunkWrites: 0, cacheHits: 0 };
 
   constructor(storage: SyncStorage, opts: DOStorageFSOptions = {}) {
@@ -118,6 +136,8 @@ export class DOStorageFS extends BaseFilesystem {
     this.cacheLimit = Math.max(1, Math.floor((opts.cacheBytes ?? 16 * 2 ** 20) / CHUNK_SIZE));
     this.dirtyLimit = Math.max(1, Math.floor((opts.maxDirtyBytes ?? 8 * 2 ** 20) / CHUNK_SIZE));
     this.onFlush = opts.onFlush;
+    this.codec = opts.codec;
+    this.tier = opts.tier;
     this.load();
   }
 
@@ -135,6 +155,14 @@ export class DOStorageFS extends BaseFilesystem {
       if (r.k === "ver") this.ver = Number(r.v);
       if (r.k === "cut" && r.v) this.cut = JSON.parse(String(r.v));
       if (r.k === "changedVer") this.changedVer = Number(r.v);
+      if (r.k === "chunkFormat") this.fmt = Number(r.v);
+    }
+    const hasFormat = sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM fs_meta WHERE k='chunkFormat'`).toArray()[0];
+    if (!Number(hasFormat?.c)) {
+      // Existing data without a recorded format predates codecs: raw chunks (format 1).
+      const any = sql.exec<{ c: number }>(`SELECT COUNT(*) AS c FROM fs_chunk`).toArray()[0];
+      this.fmt = Number(any?.c) > 0 ? 1 : 2;
+      this.setMeta("chunkFormat", this.fmt);
     }
     for (const r of sql.exec<FsNode>(`SELECT path, fid, mode, size, mtime FROM fs_node`).toArray()) {
       this.addNode({ path: r.path, fid: Number(r.fid), mode: Number(r.mode), size: Number(r.size), mtime: Number(r.mtime) });
@@ -256,8 +284,9 @@ export class DOStorageFS extends BaseFilesystem {
     const row = this.storage.sql
       .exec<{ data: unknown }>(`SELECT data FROM fs_chunk WHERE fid=? AND idx=?`, fid, idx)
       .toArray()[0];
+    if (!row) this.checkRemote(fid, idx);
     const data = new Uint8Array(CHUNK_SIZE);
-    if (row) data.set(blob(row.data));
+    if (row) this.decodeInto(blob(row.data), data);
     const e: CacheEntry = { fid, idx, data, dirty: false };
     // Make room *before* inserting: the caller is about to use (and maybe dirty) this entry.
     this.evict(1);
@@ -274,8 +303,47 @@ export class DOStorageFS extends BaseFilesystem {
       return data;
     }
     const row = this.storage.sql.exec<{ data: unknown }>(`SELECT data FROM fs_chunk WHERE fid=? AND idx=?`, fid, idx).toArray()[0];
-    if (row) data.set(blob(row.data));
+    if (!row) this.checkRemote(fid, idx);
+    if (row) this.decodeInto(blob(row.data), data);
     return data;
+  }
+
+  private checkRemote(fid: number, idx: number) {
+    if (this.tier?.isRemote(fid, idx)) {
+      this.misses.set(ckey(fid, idx), { fid, idx });
+      throw new FsError("EIO", `chunk ${fid}:${idx} is not local`);
+    }
+  }
+
+  /** Chunks reads failed on since the last call (tiering experiment). */
+  takeMisses(): { fid: number; idx: number }[] {
+    const out = [...this.misses.values()];
+    this.misses.clear();
+    return out;
+  }
+
+  /** Install fetched chunks (stored form) without bumping versions (tiering experiment). */
+  installChunks(chunks: { fid: number; idx: number; ver: number; data: Uint8Array }[]) {
+    this.tx(() => {
+      for (const c of chunks) {
+        this.storage.sql.exec(`INSERT OR IGNORE INTO fs_chunk(fid, idx, ver, data) VALUES (?, ?, ?, ?)`, c.fid, c.idx, c.ver, c.data);
+      }
+    });
+  }
+
+  private decodeInto(stored: Uint8Array, into: Uint8Array) {
+    if (this.fmt === 1) into.set(stored);
+    else decodeChunkInto(stored, into, this.codec);
+  }
+
+  /** Stored form of a chunk's logical bytes. */
+  private encode(raw: Uint8Array): Uint8Array {
+    if (this.fmt === 1) return raw.slice();
+    return encodeChunk(raw, this.codec);
+  }
+
+  get chunkFormat() {
+    return this.fmt;
   }
 
   private markDirty(e: CacheEntry) {
@@ -352,7 +420,7 @@ export class DOStorageFS extends BaseFilesystem {
         sql.exec(
           `INSERT INTO fs_chunk(fid, idx, ver, data) VALUES (?, ?, ?, ?)
            ON CONFLICT(fid, idx) DO UPDATE SET ver=excluded.ver, data=excluded.data`,
-          e.fid, e.idx, this.ver, isZero(e.data, len) ? EMPTY : e.data.slice(0, len),
+          e.fid, e.idx, this.ver, isZero(e.data, len) ? EMPTY : this.encode(e.data.subarray(0, len)),
         );
         e.dirty = false;
         this.stats.chunkWrites++;
@@ -458,10 +526,21 @@ export class DOStorageFS extends BaseFilesystem {
 
   // ---------------------------------------------------------------- restore (used by replication)
 
-  /** Apply restored chunks: keeps the highest version per (fid, idx). Caller wraps in a transaction. */
-  restoreChunks(chunks: CutChunk[]) {
+  /**
+   * Apply restored chunks: keeps the highest version per (fid, idx). Caller wraps in a transaction.
+   * `fmt` is the chunk format the chunks were shipped in; they are converted if it differs.
+   */
+  restoreChunks(chunks: CutChunk[], fmt = this.fmt) {
     const sql = this.storage.sql;
     for (const c of chunks) {
+      if (fmt !== this.fmt && c.data.length) {
+        if (fmt === 1) c.data = this.encode(c.data); // raw -> tagged
+        else {
+          const raw = new Uint8Array(CHUNK_SIZE);
+          decodeChunkInto(c.data, raw, this.codec);
+          c.data = raw.slice(0, CHUNK_SIZE); // tagged -> raw (legacy store); trimmed by node size later
+        }
+      }
       sql.exec(
         `INSERT INTO fs_chunk(fid, idx, ver, data) VALUES (?, ?, ?, ?)
          ON CONFLICT(fid, idx) DO UPDATE SET ver=excluded.ver, data=excluded.data WHERE excluded.ver > fs_chunk.ver`,

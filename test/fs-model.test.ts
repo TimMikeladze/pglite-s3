@@ -5,11 +5,13 @@ import { sqliteStorage } from "./helpers";
 // Randomized model test: DOStorageFS (tiny cache, frequent flushes, reopen) vs a Map<string, Uint8Array>.
 function rng(seed: number) { return () => ((seed = (Math.imul(seed ^ (seed >>> 15), 2246822519) + 0x9e3779b9) >>> 0) / 2 ** 32); }
 
+const zstdCodec = await (await import("../src/fs/codec")).createZstdCodec(1);
 for (const seed of Array.from({ length: 40 }, (_, i) => i + 1)) {
   test(`model seed ${seed}`, () => {
     const r = rng(seed);
     const storage = sqliteStorage();
-    let fs = new DOStorageFS(storage, { cacheBytes: 3 * CHUNK_SIZE, maxDirtyBytes: 2 * CHUNK_SIZE });
+    const codec = seed % 2 === 0 ? zstdCodec : undefined;
+    let fs = new DOStorageFS(storage, { cacheBytes: 3 * CHUNK_SIZE, maxDirtyBytes: 2 * CHUNK_SIZE, codec });
     const model = new Map<string, Uint8Array>();
     fs.mkdir("/d");
     const names = ["/d/a", "/d/b", "/d/c", "/d/e"];
@@ -46,7 +48,7 @@ for (const seed of Array.from({ length: 40 }, (_, i) => i + 1)) {
         fs.unlink(name); model.delete(name);
       } else if (op < 0.8) {
         fs.flush();
-        fs = new DOStorageFS(storage, { cacheBytes: 3 * CHUNK_SIZE, maxDirtyBytes: 2 * CHUNK_SIZE });
+        fs = new DOStorageFS(storage, { cacheBytes: 3 * CHUNK_SIZE, maxDirtyBytes: 2 * CHUNK_SIZE, codec });
       }
       // verify a random file fully
       const check = names[Math.floor(r() * names.length)];

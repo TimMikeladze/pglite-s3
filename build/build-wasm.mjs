@@ -145,6 +145,11 @@ const extFile = (name) => {
   if (!existsSync(f)) throw new Error(`unknown extension "${name}" (no ${f})`);
   return f;
 };
+// zstd (chunk compression at rest): bytes for the library's loader + a precompiled module.
+const zstdWasm = readFileSync(path.join(pkgDir("@bokuweb/zstd-wasm"), "dist/web/zstd.wasm"));
+writeFileSync(path.join(out, "zstd.wasm.bin"), zstdWasm);
+addPre(new Uint8Array(zstdWasm), "zstd");
+
 const extNames = [];
 for (const name of extensions) {
   // Stored as an uncompressed tar: it is unpacked synchronously during PGlite's preRun.
@@ -163,10 +168,11 @@ const lines = [
   'import pgliteWasm from "./pglite.wasm";',
   'import initdbWasm from "./initdb.wasm";',
   'import pgliteData from "./pglite.data";',
+  'import zstdWasm from "./zstd.wasm.bin";',
   ...[...pre.keys()].map((k, i) => `import p${i} from "./pre/${k}.wasm";`),
   ...extNames.map((n) => `import ext_${ident(n)} from "./ext/${n}.tar.bin";`),
   "",
-  "export { pgliteWasm, initdbWasm, pgliteData };",
+  "export { pgliteWasm, initdbWasm, pgliteData, zstdWasm };",
   `export const PRECOMPILED: Record<string, WebAssembly.Module> = {`,
   ...[...pre.entries()].map(([k, label], i) => `  "${k}": p${i}, // ${label}`),
   "};",

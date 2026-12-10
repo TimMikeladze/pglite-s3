@@ -19,8 +19,9 @@ Vercel / any app ──HTTP──▶ Worker (auth, routing) ──RPC──▶ D
   ltree, fuzzystrmatch, btree_gin/gist, unaccent, tablefunc, intarray, cube, earthdistance.
 - **Large databases.** PGDATA is stored as 64KB chunks in the object's SQLite storage and paged through a
   16MB cache, so the WASM heap stays around 40MB regardless of database size (tested: 500MB database →
-  38MB heap; idle index lookups ~20ms, full scan of 1.8M rows ~1.8s in local workerd). Ceiling: the
-  Durable Object storage limit (10GB per object on Workers Paid), including WAL.
+  38MB heap; idle index lookups ~20ms, full scan of 1.8M rows ~1.8s in local workerd). Chunks are
+  zstd-compressed at rest (~4× on typical row data, no measurable query cost), so the 10GB Durable
+  Object limit holds roughly 40GB of that kind of data. See `STORAGE-EXPERIMENTS.md`.
 - **Durable commits.** A query's response is released only after its writes are persisted to Durable Object
   storage (all dirty chunks are flushed in one transaction, so storage always holds a crash-consistent image).
 - **Continuous backup to R2/S3.** Changes ship ~2s after commit as compressed, immutable packs; periodic base
@@ -62,6 +63,7 @@ Pick extensions at build time to trim the bundle:
 | `PGLITE_REPLICATION_SLICE_MS` | `300` | Max time per replication alarm (queries wait while an alarm runs) |
 | `PGLITE_EXTENSIONS` | all bundled | Extensions to load at boot |
 | `PGLITE_CACHE_MB` | `16` | Chunk cache |
+| `PGLITE_COMPRESSION` | `zstd` | Chunk compression at rest: `zstd` or `none`. Safe to change any time; each chunk records its encoding |
 | `PGLITE_POSTGRESQL_CONF` | — | Extra `postgresql.conf` lines, comma-separated |
 
 Without a bucket configured, databases live only in Durable Object storage (still durable, no off-site copy).
@@ -190,6 +192,9 @@ PGlite's filesystem during startup. `pglite.wasm`'s imported memory minimum is p
 ## Limits and caveats
 
 - One writer per tenant (by design: the Durable Object). Many tenants scale out independently.
+- 10GB of *compressed* data per tenant (the Durable Object limit). Typical row data compresses ~4×;
+  vectors and already-compressed blobs barely compress. Going past it needs tiering to R2, which is
+  designed and proven feasible but not built (`STORAGE-EXPERIMENTS.md`).
 - No interactive transactions over HTTP (Drizzle's `pg-proxy` has none either); use `transaction([...])`.
 - A Durable Object does not serve requests while an alarm runs, so replication runs in short slices; while a
   large base snapshot ships, queries can wait up to ~one slice (~0.3–1s locally). Writes are slower while a

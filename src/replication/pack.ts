@@ -17,7 +17,12 @@ export async function gunzip(data: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-export async function encodePack(chunks: CutChunk[]): Promise<{ bytes: Uint8Array; raw: number }> {
+export async function encodePack(
+  chunks: CutChunk[],
+  o: { fmt?: number; gzip?: boolean } = {},
+): Promise<{ bytes: Uint8Array; raw: number }> {
+  const fmt = o.fmt ?? 1;
+  const useGzip = o.gzip ?? true;
   const raw = chunks.reduce((s, c) => s + c.data.length, 0);
   const body = new Uint8Array(raw);
   let off = 0;
@@ -25,8 +30,10 @@ export async function encodePack(chunks: CutChunk[]): Promise<{ bytes: Uint8Arra
     body.set(c.data, off);
     off += c.data.length;
   }
-  const header = new TextEncoder().encode(JSON.stringify({ chunks: chunks.map((c) => [c.fid, c.idx, c.ver, c.data.length]) }));
-  const z = await gzip(body);
+  const header = new TextEncoder().encode(
+    JSON.stringify({ fmt, z: useGzip ? "gzip" : "none", chunks: chunks.map((c) => [c.fid, c.idx, c.ver, c.data.length]) }),
+  );
+  const z = useGzip ? await gzip(body) : body;
   const out = new Uint8Array(MAGIC.length + 4 + header.length + z.length);
   out.set(MAGIC, 0);
   new DataView(out.buffer).setUint32(MAGIC.length, header.length);
@@ -35,18 +42,19 @@ export async function encodePack(chunks: CutChunk[]): Promise<{ bytes: Uint8Arra
   return { bytes: out, raw };
 }
 
-export async function decodePack(bytes: Uint8Array): Promise<CutChunk[]> {
+export async function decodePack(bytes: Uint8Array): Promise<{ fmt: number; chunks: CutChunk[] }> {
   for (let i = 0; i < MAGIC.length; i++) if (bytes[i] !== MAGIC[i]) throw new Error("not a pglite-s3 pack");
   const hl = new DataView(bytes.buffer, bytes.byteOffset).getUint32(MAGIC.length);
   const header = JSON.parse(new TextDecoder().decode(bytes.subarray(MAGIC.length + 4, MAGIC.length + 4 + hl)));
-  const body = await gunzip(bytes.subarray(MAGIC.length + 4 + hl));
+  const rest = bytes.subarray(MAGIC.length + 4 + hl);
+  const body = header.z === "none" ? rest : await gunzip(rest);
   const out: CutChunk[] = [];
   let off = 0;
   for (const [fid, idx, ver, len] of header.chunks as number[][]) {
     out.push({ fid, idx, ver, data: body.subarray(off, off + len) });
     off += len;
   }
-  return out;
+  return { fmt: header.fmt ?? 1, chunks: out };
 }
 
 export async function encodeNodes(nodes: FsNode[]): Promise<Uint8Array> {
