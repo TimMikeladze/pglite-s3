@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 640 662" width="640" height="662" role="img" aria-labelledby="rp-t rp-d">
+<title id="rp-t">How backups work</title>
+<desc id="rp-d">Every time blocks are saved they get an edit number. A backup takes every block numbered since the last backup. If a block changes during the backup, its old version is set aside first, so the backup is a clean snapshot of one moment. The snapshot is uploaded as one new file plus a map of where each block sits inside it. Then the file list is updated, which only succeeds if nobody else changed it. A brand-new server rebuilds from the file list and maps and downloads blocks as they're needed.</desc>
+<style>svg{--bg:#faf9f6;--fg:#1c1c1a;--muted:#6e6c66;--line:#c4c1b8;--box:#ffffff;--store:#f1efe9;--tile:#e7e4dc;--accent:#e8590c;--ok:#2f9e44;--blue:#1971c2;--bad:#e03131;
+font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+@media (prefers-color-scheme:dark){svg{--bg:#141518;--fg:#ececea;--muted:#a3a19b;--line:#4a4d55;--box:#1e2024;--store:#25282e;--tile:#30333a;--accent:#ff8c42;--ok:#51cf66;--blue:#4dabf7;--bad:#ff6b6b}}
+.bg{fill:var(--bg)}
+.box{fill:var(--box);stroke:var(--line);stroke-width:1.3}
+.boxd{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:5 4}
+.store{fill:var(--store);stroke:var(--line);stroke-width:1.3}
+.inner{fill:var(--store);stroke:none}
+.tile{fill:var(--tile);stroke:none}
+.ghost{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:3 3}
+.chip{fill:var(--box);stroke:var(--line);stroke-width:1.2}
+.hotF{fill:var(--accent);fill-opacity:.28;stroke:var(--accent);stroke-width:2}
+.okF{fill:var(--ok);fill-opacity:.25;stroke:var(--ok);stroke-width:2}
+.reqF{fill:var(--blue);fill-opacity:.18;stroke:var(--blue);stroke-width:2}
+.badF{fill:var(--bad);fill-opacity:.2;stroke:var(--bad);stroke-width:2}
+.hotS{fill:none;stroke:var(--accent);stroke-width:2.4}
+.okS{fill:none;stroke:var(--ok);stroke-width:2.4}
+.reqS{fill:none;stroke:var(--blue);stroke-width:2.4}
+.badS{fill:none;stroke:var(--bad);stroke-width:3.2;stroke-linecap:round}
+.wire{fill:none;stroke:var(--line);stroke-width:1.6}
+.wired{fill:none;stroke:var(--accent);stroke-width:1.6;stroke-dasharray:5 4}
+.ahead{fill:var(--line)}
+.dot{stroke:var(--bg);stroke-width:2}
+.req{fill:var(--blue)}.ok{fill:var(--ok)}.hot{fill:var(--accent)}.bad{fill:var(--bad)}.fgf{fill:var(--fg)}
+.h{font-size:21px;font-weight:700;fill:var(--fg)}
+.s{font-size:14px;fill:var(--muted)}
+.l{font-size:15px;font-weight:650;fill:var(--fg)}
+.lm{font-size:13.5px;font-weight:600;fill:var(--fg)}
+.m{font-size:12.5px;fill:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:12px;fill:var(--fg)}
+.monom{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:11.5px;fill:var(--muted)}
+.cap{font-size:14.5px;fill:var(--fg)}
+.sm{font-size:12.5px;fill:var(--fg)}
+.stepdot{fill:var(--accent)}
+.stepnum{font-size:13px;font-weight:700;fill:var(--bg)}
+.track{stroke:var(--line);stroke-width:2;stroke-linecap:round;opacity:.5}
+.prog{stroke:var(--accent);stroke-width:2;stroke-linecap:round}</style>
+<defs><marker id="rp-ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ahead" d="M0,0.5 L10,5 L0,9.5 z"/></marker><path id="rp-cow" d="M288,176 V213 H142"/><path id="rp-w" d="M288,84 V130"/><path id="rp-s1" d="M148,176 V286 H557 V370"/><path id="rp-s5" d="M428,176 V286 H557 V370"/><path id="rp-s7" d="M568,176 V286 H557 V370"/><path id="rp-scow" d="M142,230 V286 H557 V370"/><path id="rp-r1" d="M141,342 V270 H250 V176"/><path id="rp-r2" d="M406,412 V270 H390 V176"/><path id="rp-r3" d="M557,412 V270 H530 V176"/></defs>
+<rect class="bg" x="0" y="0" width="640" height="662" rx="16"/>
+<text class="h" x="32" y="48">How backups work</text>
+<text class="s" x="32" y="72">Changes are copied to cloud storage a couple of seconds after they happen</text>
+<rect class="box" x="32" y="92" width="576" height="156" rx="10"></rect>
+<text class="l" x="48" y="116" text-anchor="start">Database blocks on the server</text>
+<text class="m" x="592" y="116" text-anchor="end" opacity="0">now stamping: #9<animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1618;0.1765;0.9824;1" values="1;1;0;0;1"/></text>
+<text class="m" x="592" y="116" text-anchor="end" opacity="0">now stamping: #10<animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1765;0.1912;0.9735;0.9882;1" values="0;0;1;1;0;0"/></text>
+<rect class="tile" x="48" y="130" width="60" height="46" rx="6"></rect>
+<text class="mono" x="78" y="158" text-anchor="middle">#3</text>
+<rect class="tile" x="118" y="130" width="60" height="46" rx="6"></rect>
+<text class="mono" x="148" y="158" text-anchor="middle">#8</text>
+<rect class="tile" x="188" y="130" width="60" height="46" rx="6"></rect>
+<text class="mono" x="218" y="158" text-anchor="middle">#5</text>
+<rect class="tile" x="258" y="130" width="60" height="46" rx="6"></rect>
+<text class="mono" x="288" y="158" text-anchor="middle" opacity="0">#9<animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3794;0.3882;0.9824;1" values="1;1;0;0;1"/></text>
+<text class="mono" x="288" y="158" text-anchor="middle" opacity="0">#10<animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3882;0.3971;0.9794;0.9882;1" values="0;0;1;1;0;0"/></text>
+<rect class="tile" x="328" y="130" width="60" height="46" rx="6"></rect>
+<text class="mono" x="358" y="158" text-anchor="middle">#2</text>
+<rect class="tile" x="398" y="130" width="60" height="46" rx="6"></rect>
+<text class="mono" x="428" y="158" text-anchor="middle">#8</text>
+<rect class="tile" x="468" y="130" width="60" height="46" rx="6"></rect>
+<text class="mono" x="498" y="158" text-anchor="middle">#6</text>
+<rect class="tile" x="538" y="130" width="60" height="46" rx="6"></rect>
+<text class="mono" x="568" y="158" text-anchor="middle">#9</text>
+<rect class="reqS" x="116" y="128" width="64" height="50" rx="8" opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0306;0.0424;0.1529;0.1647;1" values="0;0;1;1;0;0"/></rect>
+<rect class="reqS" x="256" y="128" width="64" height="50" rx="8" opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0447;0.0565;0.1529;0.1647;1" values="0;0;1;1;0;0"/></rect>
+<rect class="reqS" x="396" y="128" width="64" height="50" rx="8" opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0588;0.0706;0.1529;0.1647;1" values="0;0;1;1;0;0"/></rect>
+<rect class="reqS" x="536" y="128" width="64" height="50" rx="8" opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0729;0.0847;0.1529;0.1647;1" values="0;0;1;1;0;0"/></rect>
+<g opacity="0">
+<rect class="hotF" x="368" y="196" width="224" height="30" rx="6"></rect>
+<text class="lm" x="480" y="215.5" text-anchor="middle">backing up #8 and #9</text>
+<animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1765;0.1882;0.6353;0.6471;1" values="0;0;1;1;0;0"/></g>
+<rect class="hotF" x="118" y="130" width="60" height="46" rx="6" opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1824;0.1941;0.6353;0.6471;1" values="0;0;1;1;0;0"/></rect>
+<rect class="hotF" x="258" y="130" width="60" height="46" rx="6" opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1824;0.1941;0.3765;0.3882;1" values="0;0;1;1;0;0"/></rect>
+<rect class="hotF" x="398" y="130" width="60" height="46" rx="6" opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1824;0.1941;0.6353;0.6471;1" values="0;0;1;1;0;0"/></rect>
+<rect class="hotF" x="538" y="130" width="60" height="46" rx="6" opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1824;0.1941;0.6353;0.6471;1" values="0;0;1;1;0;0"/></rect>
+<text class="m" x="48" y="216" text-anchor="start">set aside</text>
+<rect class="ghost" x="112" y="196" width="60" height="34" rx="6"></rect>
+<g opacity="0"><rect class="hotF" x="-30" y="-17" width="60" height="34" rx="6"/><text class="mono" x="0" y="4.5" text-anchor="middle">#9</text><animateMotion dur="17s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.3412;0.3882;1"><mpath xlink:href="#rp-cow"/></animateMotion><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3382;0.3412;0.6588;0.6765;1" values="0;0;1;1;0;0"/></g>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="17s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.3118;0.3412;1"><mpath xlink:href="#rp-w"/></animateMotion><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3082;0.3118;0.3412;0.3482;1" values="0;0;1;1;0;0"/></circle>
+<path id="rp-down" class="wire" d="M320,248 V300" marker-end="url(#rp-ah)"/>
+<rect class="store" x="32" y="302" width="576" height="238" rx="10"></rect>
+<text class="l" x="48" y="326" text-anchor="start">Cloud storage · acme</text>
+<rect class="box" x="48" y="342" width="186" height="178" rx="10"></rect>
+<text class="l" x="62" y="366" text-anchor="start">File list</text>
+<text class="m" x="62" y="384" text-anchor="start">which files make up acme</text>
+<text class="sm" x="62" y="412" text-anchor="start">full copy #3</text>
+<text class="sm" x="62" y="434" text-anchor="start">changes #5</text>
+<text class="sm" x="62" y="456" text-anchor="start">changes #7</text>
+<text class="sm" x="62" y="478" text-anchor="start" opacity="0">changes #9<animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7;0.7147;0.9735;0.9882;1" values="0;0;1;1;0;0"/></text>
+<rect class="hotS" x="45" y="339" width="192" height="184" rx="13" opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6647;0.7118;0.7588;1" values="0;0;1;0;0"/></rect>
+<rect class="chip" x="252" y="342" width="112" height="60" rx="6"></rect>
+<text class="sm" x="308" y="376.5" text-anchor="middle">full copy #3</text>
+<rect class="chip" x="252" y="412" width="112" height="24" rx="6"></rect>
+<text class="monom" x="308" y="428.5" text-anchor="middle">map</text>
+<rect class="chip" x="374" y="342" width="64" height="60" rx="6"></rect>
+<text class="sm" x="406" y="376.5" text-anchor="middle">#5</text>
+<rect class="chip" x="374" y="412" width="64" height="24" rx="6"></rect>
+<text class="monom" x="406" y="428.5" text-anchor="middle">map</text>
+<rect class="chip" x="448" y="342" width="64" height="60" rx="6"></rect>
+<text class="sm" x="480" y="376.5" text-anchor="middle">#7</text>
+<rect class="chip" x="448" y="412" width="64" height="24" rx="6"></rect>
+<text class="monom" x="480" y="428.5" text-anchor="middle">map</text>
+<g opacity="0">
+<rect class="hotF" x="522" y="342" width="70" height="60" rx="6"></rect>
+<text class="sm" x="557" y="376.5" text-anchor="middle">#9</text>
+<animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5529;0.5676;0.9735;0.9882;1" values="0;0;1;1;0;0"/></g>
+<g opacity="0">
+<rect class="hotF" x="522" y="412" width="70" height="24" rx="6"></rect>
+<text class="monom" x="557" y="428.5" text-anchor="middle">map</text>
+<animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6;0.6147;0.9735;0.9882;1" values="0;0;1;1;0;0"/></g>
+<text class="m" x="252" y="462" text-anchor="start">backup files never change;</text>
+<text class="m" x="252" y="480" text-anchor="start">only the file list is updated</text>
+<circle r="5.5" class="hot dot" opacity="0"><animateMotion dur="17s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.4882;0.5471;1"><mpath xlink:href="#rp-s1"/></animateMotion><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4847;0.4882;0.5471;0.5541;1" values="0;0;1;1;0;0"/></circle>
+<circle r="5.5" class="hot dot" opacity="0"><animateMotion dur="17s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.5059;0.5647;1"><mpath xlink:href="#rp-s5"/></animateMotion><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5024;0.5059;0.5647;0.5718;1" values="0;0;1;1;0;0"/></circle>
+<circle r="5.5" class="hot dot" opacity="0"><animateMotion dur="17s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.5235;0.5824;1"><mpath xlink:href="#rp-s7"/></animateMotion><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.52;0.5235;0.5824;0.5894;1" values="0;0;1;1;0;0"/></circle>
+<circle r="5.5" class="hot dot" opacity="0"><animateMotion dur="17s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.5294;0.5882;1"><mpath xlink:href="#rp-scow"/></animateMotion><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5259;0.5294;0.5882;0.5953;1" values="0;0;1;1;0;0"/></circle>
+<g opacity="0"><rect class="box" x="44" y="126" width="556" height="54" rx="6"/><text class="lm" x="320" y="158" text-anchor="middle">brand-new server: rebuilding from the backup…</text><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7882;0.8059;0.8882;0.9176;1" values="0;0;1;1;0;0"/></g>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="17s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.8;0.8471;1"><mpath xlink:href="#rp-r1"/></animateMotion><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7965;0.8;0.8471;0.8541;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="17s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.8353;0.8824;1"><mpath xlink:href="#rp-r2"/></animateMotion><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8318;0.8353;0.8824;0.8894;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="17s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.8588;0.9059;1"><mpath xlink:href="#rp-r3"/></animateMotion><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8553;0.8588;0.9059;0.9129;1" values="0;0;1;1;0;0"/></circle>
+<g opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0;0.0176;0.1529;0.1706;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="571" r="11"/><text class="stepnum" x="43" y="575.5" text-anchor="middle">1</text>
+<text class="cap" x="64" y="576">Every time blocks are saved, they're stamped with an edit number</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1706;0.1882;0.2941;0.3118;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="571" r="11"/><text class="stepnum" x="43" y="575.5" text-anchor="middle">2</text>
+<text class="cap" x="64" y="576">To back up, the server gathers every block stamped since the last</text>
+<text class="cap" x="64" y="597">backup: here #8 and #9. New edits get #10</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3118;0.3294;0.4588;0.4765;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="571" r="11"/><text class="stepnum" x="43" y="575.5" text-anchor="middle">3</text>
+<text class="cap" x="64" y="576">If a block changes during the backup, its old version is set aside</text>
+<text class="cap" x="64" y="597">first, so the backup is a clean snapshot of one moment</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4765;0.4941;0.6353;0.6529;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="571" r="11"/><text class="stepnum" x="43" y="575.5" text-anchor="middle">4</text>
+<text class="cap" x="64" y="576">The snapshot is uploaded as one new file, plus a map of where each</text>
+<text class="cap" x="64" y="597">block sits inside it</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6529;0.6706;0.7647;0.7824;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="571" r="11"/><text class="stepnum" x="43" y="575.5" text-anchor="middle">5</text>
+<text class="cap" x="64" y="576">Last, the file list is updated: that's when the backup counts. It only</text>
+<text class="cap" x="64" y="597">succeeds if nobody else changed the list, so two servers can't clash</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="17s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7824;0.8;0.9824;1" values="0;0;1;1;0"/>
+<circle class="stepdot" cx="43" cy="571" r="11"/><text class="stepnum" x="43" y="575.5" text-anchor="middle">6</text>
+<text class="cap" x="64" y="576">A brand-new server rebuilds from the file list and the maps, then</text>
+<text class="cap" x="64" y="597">downloads blocks only when they're needed</text>
+</g>
+<line class="track" x1="32" x2="608" y1="648" y2="648"/>
+<line class="prog" x1="32" x2="32" y1="648" y2="648"><animate attributeName="x2" dur="17s" repeatCount="indefinite" values="32;608"/></line>
+</svg>

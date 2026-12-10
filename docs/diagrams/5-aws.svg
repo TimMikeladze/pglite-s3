@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 640 600" width="640" height="600" role="img" aria-labelledby="aw-t aw-d">
+<title id="aw-t">How it runs on AWS</title>
+<desc id="aw-d">The router looks up which server handles this customer and sends the query there. Before answering, the server adds the change to a log in S3; entries can only be added at the exact end of the log. In the background, full backups are saved and old log entries are cleared out. When server A crashes, nothing confirmed is lost. The router starts server B, which marks itself the new owner, loads the backup, replays the log and adds a lock entry. If server A comes back, its writes are rejected.</desc>
+<style>svg{--bg:#faf9f6;--fg:#1c1c1a;--muted:#6e6c66;--line:#c4c1b8;--box:#ffffff;--store:#f1efe9;--tile:#e7e4dc;--accent:#e8590c;--ok:#2f9e44;--blue:#1971c2;--bad:#e03131;
+font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+@media (prefers-color-scheme:dark){svg{--bg:#141518;--fg:#ececea;--muted:#a3a19b;--line:#4a4d55;--box:#1e2024;--store:#25282e;--tile:#30333a;--accent:#ff8c42;--ok:#51cf66;--blue:#4dabf7;--bad:#ff6b6b}}
+.bg{fill:var(--bg)}
+.box{fill:var(--box);stroke:var(--line);stroke-width:1.3}
+.boxd{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:5 4}
+.store{fill:var(--store);stroke:var(--line);stroke-width:1.3}
+.inner{fill:var(--store);stroke:none}
+.tile{fill:var(--tile);stroke:none}
+.ghost{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:3 3}
+.chip{fill:var(--box);stroke:var(--line);stroke-width:1.2}
+.hotF{fill:var(--accent);fill-opacity:.28;stroke:var(--accent);stroke-width:2}
+.okF{fill:var(--ok);fill-opacity:.25;stroke:var(--ok);stroke-width:2}
+.reqF{fill:var(--blue);fill-opacity:.18;stroke:var(--blue);stroke-width:2}
+.badF{fill:var(--bad);fill-opacity:.2;stroke:var(--bad);stroke-width:2}
+.hotS{fill:none;stroke:var(--accent);stroke-width:2.4}
+.okS{fill:none;stroke:var(--ok);stroke-width:2.4}
+.reqS{fill:none;stroke:var(--blue);stroke-width:2.4}
+.badS{fill:none;stroke:var(--bad);stroke-width:3.2;stroke-linecap:round}
+.wire{fill:none;stroke:var(--line);stroke-width:1.6}
+.wired{fill:none;stroke:var(--accent);stroke-width:1.6;stroke-dasharray:5 4}
+.ahead{fill:var(--line)}
+.dot{stroke:var(--bg);stroke-width:2}
+.req{fill:var(--blue)}.ok{fill:var(--ok)}.hot{fill:var(--accent)}.bad{fill:var(--bad)}.fgf{fill:var(--fg)}
+.h{font-size:21px;font-weight:700;fill:var(--fg)}
+.s{font-size:14px;fill:var(--muted)}
+.l{font-size:15px;font-weight:650;fill:var(--fg)}
+.lm{font-size:13.5px;font-weight:600;fill:var(--fg)}
+.m{font-size:12.5px;fill:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:12px;fill:var(--fg)}
+.monom{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:11.5px;fill:var(--muted)}
+.cap{font-size:14.5px;fill:var(--fg)}
+.sm{font-size:12.5px;fill:var(--fg)}
+.stepdot{fill:var(--accent)}
+.stepnum{font-size:13px;font-weight:700;fill:var(--bg)}
+.track{stroke:var(--line);stroke-width:2;stroke-linecap:round;opacity:.5}
+.prog{stroke:var(--accent);stroke-width:2;stroke-linecap:round}</style>
+<defs><marker id="aw-ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ahead" d="M0,0.5 L10,5 L0,9.5 z"/></marker><path id="aw-aj" d="M167,306 V330 H190 V374"/><path id="aw-as" d="M240,306 V340 H450 V366"/><path id="aw-sb" d="M548,366 V306"/><path id="aw-jb" d="M150,370 V336 H420 V306"/><path id="aw-bj" d="M520,306 V344 H230 V374"/><path id="aw-aj2" d="M100,306 V336 H270 V374"/></defs>
+<rect class="bg" x="0" y="0" width="640" height="600" rx="16"/>
+<text class="h" x="32" y="48">How it runs on AWS</text>
+<text class="s" x="32" y="72">Servers can come and go: every change is logged in S3 first</text>
+<rect class="box" x="32" y="92" width="160" height="56" rx="10"></rect>
+<text class="l" x="112" y="125" text-anchor="middle">Your app</text>
+<path id="aw-c" class="wire" d="M192,120 H228" marker-end="url(#aw-ah)"/>
+<rect class="box" x="230" y="92" width="180" height="56" rx="10"></rect>
+<text class="l" x="320" y="116" text-anchor="middle">Router</text>
+<text class="m" x="320" y="136" text-anchor="middle">finds the right server</text>
+<path id="aw-o" class="wire" d="M410,120 H426" marker-end="url(#aw-ah)"/>
+<rect class="store" x="428" y="92" width="180" height="56" rx="10"></rect>
+<text class="m" x="440" y="114" text-anchor="start">acme is served by</text>
+<text class="lm" x="440" y="134" text-anchor="start" opacity="0">server A<animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.775;0.7889;0.9833;1" values="1;1;0;0;1"/></text>
+<text class="lm" x="440" y="134" text-anchor="start" opacity="0">server B<animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7889;0.8028;0.975;0.9889;1" values="0;0;1;1;0;0"/></text>
+<rect class="reqS" x="425" y="89" width="186" height="62" rx="13" opacity="0"><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.05;0.0722;0.0944;1" values="0;0;1;0;0"/></rect>
+<rect class="okS" x="425" y="89" width="186" height="62" rx="13" opacity="0"><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7722;0.8028;0.8333;1" values="0;0;1;0;0"/></rect>
+<path id="aw-ra" class="wire" d="M320,148 V172 H167 V194" marker-end="url(#aw-ah)"/>
+<path id="aw-rb" class="wire" d="M320,148 V172 H473 V194" marker-end="url(#aw-ah)"/>
+<g>
+<rect class="box" x="32" y="196" width="270" height="110" rx="10"></rect>
+<text class="l" x="48" y="222" text-anchor="start">Server A</text>
+<text class="m" x="48" y="242" text-anchor="start">runs Postgres for acme</text>
+<rect class="inner" x="48" y="256" width="238" height="34" rx="6"></rect>
+<text class="lm" x="167" y="278" text-anchor="middle">its disk is only a cache</text>
+<animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4944;0.5222;0.9778;1" values="1;1;0.35;0.35;1"/></g>
+<g opacity="0"><path class="badS" d="M265,211 L287,233 M287,211 L265,233"/><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5;0.5111;0.5889;0.6;1" values="0;0;1;1;0;0"/></g>
+<rect class="boxd" x="338" y="196" width="270" height="110" rx="10" opacity="0"><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.575;0.5889;0.9833;1" values="1;1;0;0;1"/></rect>
+<g opacity="0">
+<rect class="box" x="338" y="196" width="270" height="110" rx="10"></rect>
+<text class="l" x="354" y="222" text-anchor="start">Server B</text>
+<text class="m" x="354" y="242" text-anchor="start">started by the router</text>
+<rect class="inner" x="354" y="256" width="238" height="34" rx="6"></rect>
+<text class="lm" x="473" y="278" text-anchor="middle">its disk is only a cache</text>
+<animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5889;0.6028;0.975;0.9889;1" values="0;0;1;1;0;0"/></g>
+<rect class="store" x="32" y="352" width="340" height="124" rx="10"></rect>
+<rect class="box" x="48" y="366" width="308" height="44" rx="6"></rect>
+<text class="l" x="48" y="440" text-anchor="start">Change log in S3</text>
+<text class="m" x="48" y="460" text-anchor="start">new entries only at the very end</text>
+<g opacity="0">
+<rect class="tile" x="52" y="370" width="36" height="36" rx="4"></rect>
+<animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4111;0.4389;0.9778;1" values="1;1;0;0;1"/></g>
+<g opacity="0">
+<rect class="tile" x="92" y="370" width="36" height="36" rx="4"></rect>
+<animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4222;0.45;0.9778;1" values="1;1;0;0;1"/></g>
+<g>
+<rect class="tile" x="132" y="370" width="36" height="36" rx="4"></rect>
+</g>
+<g opacity="0">
+<rect class="hotF" x="172" y="370" width="36" height="36" rx="4"></rect>
+<animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2278;0.2417;0.975;0.9889;1" values="0;0;1;1;0;0"/></g>
+<g opacity="0">
+<rect class="okF" x="212" y="370" width="36" height="36" rx="4"></rect>
+<text class="sm" x="230" y="392" text-anchor="middle">lock</text>
+<animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7556;0.7694;0.975;0.9889;1" values="0;0;1;1;0;0"/></g>
+<g><path class="hotS" d="M0,-8 V8"/><animateTransform attributeName="transform" type="translate" dur="18s" repeatCount="indefinite" calcMode="discrete" keyTimes="0;0.2278;0.7556" values="170,388;210,388;250,388"/></g>
+<rect class="store" x="388" y="352" width="220" height="124" rx="10"></rect>
+<rect class="box" x="404" y="366" width="92" height="44" rx="6"></rect>
+<text class="lm" x="450" y="385" text-anchor="middle">file list</text>
+<text class="monom" x="450" y="402" text-anchor="middle" opacity="0">owner #3<animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6194;0.6333;0.9833;1" values="1;1;0;0;1"/></text>
+<text class="monom" x="450" y="402" text-anchor="middle" opacity="0">owner #4<animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6333;0.6472;0.975;0.9889;1" values="0;0;1;1;0;0"/></text>
+<rect class="chip" x="504" y="366" width="88" height="44" rx="6"></rect>
+<text class="sm" x="548" y="392.5" text-anchor="middle">backups</text>
+<text class="l" x="404" y="440" text-anchor="start">Backups in S3</text>
+<text class="m" x="404" y="460" text-anchor="start">full copies + file list</text>
+<rect class="hotS" x="401" y="363" width="98" height="50" rx="9" opacity="0"><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3778;0.4056;0.4333;1" values="0;0;1;0;0"/></rect>
+<rect class="okS" x="401" y="363" width="98" height="50" rx="9" opacity="0"><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6056;0.6361;0.6667;1" values="0;0;1;0;0"/></rect>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="18s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.0111;0.0444;1"><mpath xlink:href="#aw-c"/></animateMotion><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0078;0.0111;0.0444;0.0511;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="18s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.0944;0.1444;1"><mpath xlink:href="#aw-ra"/></animateMotion><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0911;0.0944;0.1444;0.1511;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="hot dot" opacity="0"><animateMotion dur="18s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.1778;0.2278;1"><mpath xlink:href="#aw-aj"/></animateMotion><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1744;0.1778;0.2278;0.2344;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="ok dot" opacity="0"><animateMotion dur="18s" repeatCount="indefinite" calcMode="linear" keyPoints="1;1;0;0" keyTimes="0;0.2556;0.3;1"><mpath xlink:href="#aw-ra"/></animateMotion><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2522;0.2556;0.3;0.3067;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="ok dot" opacity="0"><animateMotion dur="18s" repeatCount="indefinite" calcMode="linear" keyPoints="1;1;0;0" keyTimes="0;0.3028;0.3278;1"><mpath xlink:href="#aw-c"/></animateMotion><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2994;0.3028;0.3278;0.3344;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="hot dot" opacity="0"><animateMotion dur="18s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.3389;0.3833;1"><mpath xlink:href="#aw-as"/></animateMotion><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3356;0.3389;0.3833;0.39;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="18s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.5556;0.5889;1"><mpath xlink:href="#aw-rb"/></animateMotion><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5522;0.5556;0.5889;0.5956;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="18s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.6444;0.6833;1"><mpath xlink:href="#aw-sb"/></animateMotion><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6411;0.6444;0.6833;0.69;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="18s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.6833;0.7278;1"><mpath xlink:href="#aw-jb"/></animateMotion><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.68;0.6833;0.7278;0.7344;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="ok dot" opacity="0"><animateMotion dur="18s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.7278;0.7556;1"><mpath xlink:href="#aw-bj"/></animateMotion><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7244;0.7278;0.7556;0.7622;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="hot dot" opacity="0"><animateMotion dur="18s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.8278;0.8722;1"><mpath xlink:href="#aw-aj2"/></animateMotion><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.825;0.8278;0.8722;0.8833;1" values="0;0;0.7;0.7;0;0"/></circle>
+<g opacity="0"><path class="badS" d="M260,378 L280,398 M280,378 L260,398"/><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8722;0.8806;0.9583;0.9667;1" values="0;0;1;1;0;0"/></g>
+<g opacity="0"><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0;0.0167;0.15;0.1667;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="509" r="11"/><text class="stepnum" x="43" y="513.5" text-anchor="middle">1</text>
+<text class="cap" x="64" y="514">The router looks up which server handles this customer and sends the</text>
+<text class="cap" x="64" y="535">query there</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1667;0.1833;0.3167;0.3333;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="509" r="11"/><text class="stepnum" x="43" y="513.5" text-anchor="middle">2</text>
+<text class="cap" x="64" y="514">Before answering, the server adds the change to a log in S3. An entry</text>
+<text class="cap" x="64" y="535">can only go at the exact end of the log, which stops two servers from</text>
+<text class="cap" x="64" y="556">both writing</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3333;0.35;0.4722;0.4889;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="509" r="11"/><text class="stepnum" x="43" y="513.5" text-anchor="middle">3</text>
+<text class="cap" x="64" y="514">In the background, full backups are saved and old log entries are</text>
+<text class="cap" x="64" y="535">cleared out</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4889;0.5056;0.5611;0.5778;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="509" r="11"/><text class="stepnum" x="43" y="513.5" text-anchor="middle">4</text>
+<text class="cap" x="64" y="514">Server A crashes. Nothing confirmed is lost: its disk was only a</text>
+<text class="cap" x="64" y="535">cache, and every change is already in S3</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5778;0.5944;0.7944;0.8111;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="509" r="11"/><text class="stepnum" x="43" y="513.5" text-anchor="middle">5</text>
+<text class="cap" x="64" y="514">The router starts server B. It marks itself the new owner, loads the</text>
+<text class="cap" x="64" y="535">latest backup, replays the log, and adds a lock entry</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="18s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8111;0.8278;0.9833;1" values="0;0;1;1;0"/>
+<circle class="stepdot" cx="43" cy="509" r="11"/><text class="stepnum" x="43" y="513.5" text-anchor="middle">6</text>
+<text class="cap" x="64" y="514">If server A wakes up and tries to write, it's rejected because the log</text>
+<text class="cap" x="64" y="535">has moved on. It can never confirm a write again</text>
+</g>
+<line class="track" x1="32" x2="608" y1="586" y2="586"/>
+<line class="prog" x1="32" x2="32" y1="586" y2="586"><animate attributeName="x2" dur="18s" repeatCount="indefinite" values="32;608"/></line>
+</svg>

@@ -1,0 +1,164 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 640 694" width="640" height="694" role="img" aria-labelledby="cp-t cp-d">
+<title id="cp-t">How a change is saved</title>
+<desc id="cp-d">Your app asks Postgres to save an order. Postgres first notes the change in its change log, then updates the table, both in memory. Only the change log is saved to durable storage, as one saved block, and then your app gets its confirmation. Updated table blocks wait in memory, so a block changed twice is saved once. Every so often a checkpoint saves them all together, and if the server crashes first, Postgres replays the change log to rebuild them.</desc>
+<style>svg{--bg:#faf9f6;--fg:#1c1c1a;--muted:#6e6c66;--line:#c4c1b8;--box:#ffffff;--store:#f1efe9;--tile:#e7e4dc;--accent:#e8590c;--ok:#2f9e44;--blue:#1971c2;--bad:#e03131;
+font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+@media (prefers-color-scheme:dark){svg{--bg:#141518;--fg:#ececea;--muted:#a3a19b;--line:#4a4d55;--box:#1e2024;--store:#25282e;--tile:#30333a;--accent:#ff8c42;--ok:#51cf66;--blue:#4dabf7;--bad:#ff6b6b}}
+.bg{fill:var(--bg)}
+.box{fill:var(--box);stroke:var(--line);stroke-width:1.3}
+.boxd{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:5 4}
+.store{fill:var(--store);stroke:var(--line);stroke-width:1.3}
+.inner{fill:var(--store);stroke:none}
+.tile{fill:var(--tile);stroke:none}
+.ghost{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:3 3}
+.chip{fill:var(--box);stroke:var(--line);stroke-width:1.2}
+.hotF{fill:var(--accent);fill-opacity:.28;stroke:var(--accent);stroke-width:2}
+.okF{fill:var(--ok);fill-opacity:.25;stroke:var(--ok);stroke-width:2}
+.reqF{fill:var(--blue);fill-opacity:.18;stroke:var(--blue);stroke-width:2}
+.badF{fill:var(--bad);fill-opacity:.2;stroke:var(--bad);stroke-width:2}
+.hotS{fill:none;stroke:var(--accent);stroke-width:2.4}
+.okS{fill:none;stroke:var(--ok);stroke-width:2.4}
+.reqS{fill:none;stroke:var(--blue);stroke-width:2.4}
+.badS{fill:none;stroke:var(--bad);stroke-width:3.2;stroke-linecap:round}
+.wire{fill:none;stroke:var(--line);stroke-width:1.6}
+.wired{fill:none;stroke:var(--accent);stroke-width:1.6;stroke-dasharray:5 4}
+.ahead{fill:var(--line)}
+.dot{stroke:var(--bg);stroke-width:2}
+.req{fill:var(--blue)}.ok{fill:var(--ok)}.hot{fill:var(--accent)}.bad{fill:var(--bad)}.fgf{fill:var(--fg)}
+.h{font-size:21px;font-weight:700;fill:var(--fg)}
+.s{font-size:14px;fill:var(--muted)}
+.l{font-size:15px;font-weight:650;fill:var(--fg)}
+.lm{font-size:13.5px;font-weight:600;fill:var(--fg)}
+.m{font-size:12.5px;fill:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:12px;fill:var(--fg)}
+.monom{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:11.5px;fill:var(--muted)}
+.cap{font-size:14.5px;fill:var(--fg)}
+.sm{font-size:12.5px;fill:var(--fg)}
+.stepdot{fill:var(--accent)}
+.stepnum{font-size:13px;font-weight:700;fill:var(--bg)}
+.track{stroke:var(--line);stroke-width:2;stroke-linecap:round;opacity:.5}
+.prog{stroke:var(--accent);stroke-width:2;stroke-linecap:round}</style>
+<defs><marker id="cp-ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ahead" d="M0,0.5 L10,5 L0,9.5 z"/></marker><path id="cp-t1" d="M476,238 V356"/><path id="cp-t2" d="M132,238 V356"/><path id="cp-t3" d="M132,238 V318 H270 V398"/><path id="cp-t4" d="M132,238 V318 H338 V398"/><path id="cp-t5" d="M485,372 V530"/><path id="cp-t6" d="M150,414 V530"/></defs>
+<rect class="bg" x="0" y="0" width="640" height="694" rx="16"/>
+<text class="h" x="32" y="48">How a change is saved</text>
+<text class="s" x="32" y="72">Inside one customer's database server</text>
+<rect class="chip" x="32" y="92" width="246" height="34" rx="17"></rect>
+<text class="mono" x="155" y="114" text-anchor="middle">INSERT INTO orders …</text>
+<g opacity="0">
+<rect class="okF" x="398" y="92" width="210" height="34" rx="17"></rect>
+<text class="lm" x="503" y="114" text-anchor="middle">confirmed to your app</text>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4625;0.4781;0.9719;0.9875;1" values="0;0;1;1;0;0"/></g>
+<rect class="box" x="32" y="146" width="576" height="112" rx="10"></rect>
+<text class="l" x="48" y="170" text-anchor="start">Postgres</text>
+<text class="m" x="48" y="194" text-anchor="start">table pages</text>
+<rect class="tile" x="48" y="206" width="34" height="32" rx="4"></rect>
+<rect class="tile" x="90" y="206" width="34" height="32" rx="4"></rect>
+<rect class="tile" x="132" y="206" width="34" height="32" rx="4"></rect>
+<rect class="tile" x="174" y="206" width="34" height="32" rx="4"></rect>
+<rect class="tile" x="216" y="206" width="34" height="32" rx="4"></rect>
+<rect class="tile" x="258" y="206" width="34" height="32" rx="4"></rect>
+<text class="m" x="360" y="194" text-anchor="start">change log (every edit, in order)</text>
+<rect class="tile" x="360" y="206" width="232" height="32" rx="4"></rect>
+<rect class="reqS" x="32" y="146" width="576" height="112" rx="10" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0188;0.0313;0.1063;0.1188;1" values="0;0;1;1;0;0"/></rect>
+<rect class="hotF" x="366" y="211" width="70" height="22" rx="3" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1313;0.1438;0.4;0.4125;1" values="0;0;1;1;0;0"/></rect>
+<rect class="hotF" x="132" y="206" width="34" height="32" rx="4" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.25;0.2625;0.6;0.6125;1" values="0;0;1;1;0;0"/></rect>
+<path id="cp-w1" class="wire" d="M150,258 V300" marker-end="url(#cp-ah)"/>
+<path id="cp-w2" class="wire" d="M476,258 V300" marker-end="url(#cp-ah)"/>
+<rect class="box" x="32" y="302" width="576" height="128" rx="10"></rect>
+<text class="l" x="48" y="326" text-anchor="start">Fast memory</text>
+<text class="m" x="160" y="326" text-anchor="start">the database file, in 64KB blocks</text>
+<rect class="tile" x="48" y="340" width="58" height="32" rx="5"></rect>
+<text class="m" x="77" y="360.5" text-anchor="middle">table</text>
+<rect class="tile" x="116" y="340" width="58" height="32" rx="5"></rect>
+<text class="m" x="145" y="360.5" text-anchor="middle">table</text>
+<rect class="tile" x="184" y="340" width="58" height="32" rx="5"></rect>
+<text class="m" x="213" y="360.5" text-anchor="middle">table</text>
+<rect class="tile" x="252" y="340" width="58" height="32" rx="5"></rect>
+<text class="m" x="281" y="360.5" text-anchor="middle">table</text>
+<rect class="tile" x="320" y="340" width="58" height="32" rx="5"></rect>
+<text class="m" x="349" y="360.5" text-anchor="middle">table</text>
+<rect class="tile" x="388" y="340" width="58" height="32" rx="5"></rect>
+<text class="m" x="417" y="360.5" text-anchor="middle">table</text>
+<rect class="tile" x="456" y="340" width="58" height="32" rx="5"></rect>
+<text class="lm" x="485" y="360.5" text-anchor="middle">log</text>
+<rect class="tile" x="524" y="340" width="58" height="32" rx="5"></rect>
+<text class="m" x="553" y="360.5" text-anchor="middle">table</text>
+<rect class="tile" x="48" y="382" width="58" height="32" rx="5"></rect>
+<text class="m" x="77" y="402.5" text-anchor="middle">table</text>
+<rect class="tile" x="116" y="382" width="58" height="32" rx="5"></rect>
+<text class="m" x="145" y="402.5" text-anchor="middle">table</text>
+<rect class="tile" x="184" y="382" width="58" height="32" rx="5"></rect>
+<text class="m" x="213" y="402.5" text-anchor="middle">table</text>
+<rect class="tile" x="252" y="382" width="58" height="32" rx="5"></rect>
+<text class="m" x="281" y="402.5" text-anchor="middle">table</text>
+<rect class="tile" x="320" y="382" width="58" height="32" rx="5"></rect>
+<text class="m" x="349" y="402.5" text-anchor="middle">table</text>
+<rect class="tile" x="388" y="382" width="58" height="32" rx="5"></rect>
+<text class="m" x="417" y="402.5" text-anchor="middle">table</text>
+<rect class="tile" x="456" y="382" width="58" height="32" rx="5"></rect>
+<text class="m" x="485" y="402.5" text-anchor="middle">table</text>
+<rect class="tile" x="524" y="382" width="58" height="32" rx="5"></rect>
+<text class="lm" x="553" y="402.5" text-anchor="middle">status</text>
+<circle r="6.5" class="hot dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.1688;0.2188;1"><mpath xlink:href="#cp-t1"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.165;0.1688;0.2188;0.2263;1" values="0;0;1;1;0;0"/></circle>
+<rect class="hotF" x="456" y="340" width="58" height="32" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2188;0.2313;0.4188;0.4313;1" values="0;0;1;1;0;0"/></rect>
+<rect class="okF" x="456" y="340" width="58" height="32" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.425;0.4375;0.9625;0.975;1" values="0;0;1;1;0;0"/></rect>
+<circle r="6.5" class="hot dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.5188;0.5625;1"><mpath xlink:href="#cp-t2"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.515;0.5188;0.5625;0.57;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="hot dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.5438;0.5938;1"><mpath xlink:href="#cp-t3"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.54;0.5438;0.5938;0.6012;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="hot dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.5688;0.6188;1"><mpath xlink:href="#cp-t4"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.565;0.5688;0.6188;0.6263;1" values="0;0;1;1;0;0"/></circle>
+<rect class="hotF" x="116" y="340" width="58" height="32" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5625;0.575;0.8;0.8125;1" values="0;0;1;1;0;0"/></rect>
+<rect class="hotF" x="252" y="382" width="58" height="32" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5875;0.6;0.8;0.8125;1" values="0;0;1;1;0;0"/></rect>
+<rect class="hotF" x="320" y="382" width="58" height="32" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6125;0.625;0.8;0.8125;1" values="0;0;1;1;0;0"/></rect>
+<text class="m" x="592" y="326" text-anchor="end" opacity="0">changed twice, saved once<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6438;0.6563;0.7063;0.7188;1" values="0;0;1;1;0;0"/></text>
+<rect class="hotS" x="113" y="337" width="64" height="38" rx="8" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6438;0.675;0.7063;1" values="0;0;1;0;0"/></rect>
+<rect class="hotF" x="524" y="382" width="58" height="32" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.725;0.7375;0.8;0.8125;1" values="0;0;1;1;0;0"/></rect>
+<rect class="okF" x="116" y="340" width="58" height="32" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8;0.8125;0.9625;0.975;1" values="0;0;1;1;0;0"/></rect>
+<rect class="okF" x="252" y="382" width="58" height="32" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8;0.8125;0.9625;0.975;1" values="0;0;1;1;0;0"/></rect>
+<rect class="okF" x="320" y="382" width="58" height="32" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8;0.8125;0.9625;0.975;1" values="0;0;1;1;0;0"/></rect>
+<rect class="okF" x="524" y="382" width="58" height="32" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8;0.8125;0.9625;0.975;1" values="0;0;1;1;0;0"/></rect>
+<path id="cp-w3" class="wire" d="M150,430 V470" marker-end="url(#cp-ah)"/>
+<path id="cp-w4" class="wire" d="M476,430 V470" marker-end="url(#cp-ah)"/>
+<rect class="store" x="32" y="472" width="576" height="100" rx="10"></rect>
+<text class="l" x="48" y="496" text-anchor="start">Durable storage</text>
+<text class="m" x="182" y="496" text-anchor="start">survives crashes and restarts</text>
+<circle r="6.5" class="ok dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.3563;0.4125;1"><mpath xlink:href="#cp-t5"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3525;0.3563;0.4125;0.42;1" values="0;0;1;1;0;0"/></circle>
+<g opacity="0">
+<rect class="okF" x="48" y="512" width="180" height="34" rx="6"></rect>
+<text class="sm" x="138" y="533.5" text-anchor="middle">+1 block: the change log</text>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4125;0.425;0.9625;0.975;1" values="0;0;1;1;0;0"/></g>
+<circle r="6.5" class="ok dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.75;0.8;1"><mpath xlink:href="#cp-t6"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7463;0.75;0.8;0.8075;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="ok dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.7563;0.8;1"><mpath xlink:href="#cp-w4"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7525;0.7563;0.8;0.8075;1" values="0;0;1;1;0;0"/></circle>
+<g opacity="0">
+<rect class="okF" x="242" y="512" width="350" height="34" rx="6"></rect>
+<text class="sm" x="417" y="533.5" text-anchor="middle">+4 blocks, all at once: 3 table blocks + status</text>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8;0.8125;0.9625;0.975;1" values="0;0;1;1;0;0"/></g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0;0.0188;0.1063;0.125;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="603" r="11"/><text class="stepnum" x="43" y="607.5" text-anchor="middle">1</text>
+<text class="cap" x="64" y="608">Your app asks Postgres to save a new order</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.125;0.1438;0.225;0.2438;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="603" r="11"/><text class="stepnum" x="43" y="607.5" text-anchor="middle">2</text>
+<text class="cap" x="64" y="608">Postgres first writes the change into its change log: a running list</text>
+<text class="cap" x="64" y="629">of every edit, in order. For now it's only in memory</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2438;0.2625;0.325;0.3438;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="603" r="11"/><text class="stepnum" x="43" y="607.5" text-anchor="middle">3</text>
+<text class="cap" x="64" y="608">It also updates the table itself, again only in memory</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3438;0.3625;0.4813;0.5;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="603" r="11"/><text class="stepnum" x="43" y="607.5" text-anchor="middle">4</text>
+<text class="cap" x="64" y="608">The change log is saved to durable storage, just one block. Only then</text>
+<text class="cap" x="64" y="629">does your app hear 'done', so a crash can't lose a confirmed order</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5;0.5188;0.7062;0.725;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="603" r="11"/><text class="stepnum" x="43" y="607.5" text-anchor="middle">5</text>
+<text class="cap" x="64" y="608">Updated table blocks wait in memory. If a block changes again before</text>
+<text class="cap" x="64" y="629">it's saved, it's still saved just once, which keeps costs down</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.725;0.7438;0.9813;1" values="0;0;1;1;0"/>
+<circle class="stepdot" cx="43" cy="603" r="11"/><text class="stepnum" x="43" y="607.5" text-anchor="middle">6</text>
+<text class="cap" x="64" y="608">Every so often a checkpoint saves them all together. If the server</text>
+<text class="cap" x="64" y="629">crashes before that, Postgres replays the change log to rebuild them</text>
+</g>
+<line class="track" x1="32" x2="608" y1="680" y2="680"/>
+<line class="prog" x1="32" x2="32" y1="680" y2="680"><animate attributeName="x2" dur="16s" repeatCount="indefinite" values="32;608"/></line>
+</svg>

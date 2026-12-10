@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 640 590" width="640" height="590" role="img" aria-labelledby="tr-t tr-d">
+<title id="tr-t">Databases bigger than the server</title>
+<desc id="tr-d">Every block on the server is also in a backup file in cloud storage, at a known spot. When the server gets too full, the blocks used least recently are removed from it; they are still in cloud storage. A query that needs one of them finds it missing and stops. The server downloads just that part of the backup file, plus the next few blocks, and runs the query again, which succeeds.</desc>
+<style>svg{--bg:#faf9f6;--fg:#1c1c1a;--muted:#6e6c66;--line:#c4c1b8;--box:#ffffff;--store:#f1efe9;--tile:#e7e4dc;--accent:#e8590c;--ok:#2f9e44;--blue:#1971c2;--bad:#e03131;
+font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+@media (prefers-color-scheme:dark){svg{--bg:#141518;--fg:#ececea;--muted:#a3a19b;--line:#4a4d55;--box:#1e2024;--store:#25282e;--tile:#30333a;--accent:#ff8c42;--ok:#51cf66;--blue:#4dabf7;--bad:#ff6b6b}}
+.bg{fill:var(--bg)}
+.box{fill:var(--box);stroke:var(--line);stroke-width:1.3}
+.boxd{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:5 4}
+.store{fill:var(--store);stroke:var(--line);stroke-width:1.3}
+.inner{fill:var(--store);stroke:none}
+.tile{fill:var(--tile);stroke:none}
+.ghost{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:3 3}
+.chip{fill:var(--box);stroke:var(--line);stroke-width:1.2}
+.hotF{fill:var(--accent);fill-opacity:.28;stroke:var(--accent);stroke-width:2}
+.okF{fill:var(--ok);fill-opacity:.25;stroke:var(--ok);stroke-width:2}
+.reqF{fill:var(--blue);fill-opacity:.18;stroke:var(--blue);stroke-width:2}
+.badF{fill:var(--bad);fill-opacity:.2;stroke:var(--bad);stroke-width:2}
+.hotS{fill:none;stroke:var(--accent);stroke-width:2.4}
+.okS{fill:none;stroke:var(--ok);stroke-width:2.4}
+.reqS{fill:none;stroke:var(--blue);stroke-width:2.4}
+.badS{fill:none;stroke:var(--bad);stroke-width:3.2;stroke-linecap:round}
+.wire{fill:none;stroke:var(--line);stroke-width:1.6}
+.wired{fill:none;stroke:var(--accent);stroke-width:1.6;stroke-dasharray:5 4}
+.ahead{fill:var(--line)}
+.dot{stroke:var(--bg);stroke-width:2}
+.req{fill:var(--blue)}.ok{fill:var(--ok)}.hot{fill:var(--accent)}.bad{fill:var(--bad)}.fgf{fill:var(--fg)}
+.h{font-size:21px;font-weight:700;fill:var(--fg)}
+.s{font-size:14px;fill:var(--muted)}
+.l{font-size:15px;font-weight:650;fill:var(--fg)}
+.lm{font-size:13.5px;font-weight:600;fill:var(--fg)}
+.m{font-size:12.5px;fill:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:12px;fill:var(--fg)}
+.monom{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:11.5px;fill:var(--muted)}
+.cap{font-size:14.5px;fill:var(--fg)}
+.sm{font-size:12.5px;fill:var(--fg)}
+.stepdot{fill:var(--accent)}
+.stepnum{font-size:13px;font-weight:700;fill:var(--bg)}
+.track{stroke:var(--line);stroke-width:2;stroke-linecap:round;opacity:.5}
+.prog{stroke:var(--accent);stroke-width:2;stroke-linecap:round}</style>
+<defs><marker id="tr-ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ahead" d="M0,0.5 L10,5 L0,9.5 z"/></marker><path id="tr-q" d="M182,428 V396"/><path id="tr-g" d="M463.75,332 V312 H330 V379 H142"/></defs>
+<rect class="bg" x="0" y="0" width="640" height="590" rx="16"/>
+<text class="h" x="32" y="48">Databases bigger than the server</text>
+<text class="s" x="32" y="72">Cloud storage keeps everything; the server keeps what's in use</text>
+<rect class="box" x="32" y="92" width="300" height="316" rx="10"></rect>
+<text class="l" x="48" y="116" text-anchor="start">On the server</text>
+<text class="m" x="48" y="136" text-anchor="start">limit: 8 GB</text>
+<text class="m" x="316" y="136" text-anchor="end" opacity="0">8.1 GB used<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2969;0.3125;0.9813;1" values="1;1;0;0;1"/></text>
+<text class="m" x="316" y="136" text-anchor="end" opacity="0">6 GB used<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3125;0.3281;0.9719;0.9875;1" values="0;0;1;1;0;0"/></text>
+<rect class="tile" x="48" y="152" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="114" y="152" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="180" y="152" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="246" y="152" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="48" y="194" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="114" y="194" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="180" y="194" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="246" y="194" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="48" y="236" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="114" y="236" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="180" y="236" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="246" y="236" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="48" y="278" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="114" y="278" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="180" y="278" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="246" y="278" width="56" height="34" rx="5"></rect>
+<rect class="ghost" x="48" y="320" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="48" y="320" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2125;0.2438;0.9813;1" values="1;1;0;0;1"/></rect>
+<rect class="ghost" x="114" y="320" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="114" y="320" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2219;0.2531;0.9813;1" values="1;1;0;0;1"/></rect>
+<rect class="ghost" x="180" y="320" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="180" y="320" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2313;0.2625;0.9813;1" values="1;1;0;0;1"/></rect>
+<rect class="ghost" x="246" y="320" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="246" y="320" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2406;0.2719;0.9813;1" values="1;1;0;0;1"/></rect>
+<rect class="ghost" x="48" y="362" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="48" y="362" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2125;0.2438;0.6625;0.6875;1" values="1;1;0;0;1;1"/></rect>
+<rect class="ghost" x="114" y="362" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="114" y="362" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2219;0.2531;0.6625;0.6875;1" values="1;1;0;0;1;1"/></rect>
+<rect class="ghost" x="180" y="362" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="180" y="362" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2313;0.2625;0.6625;0.6875;1" values="1;1;0;0;1;1"/></rect>
+<rect class="ghost" x="246" y="362" width="56" height="34" rx="5"></rect>
+<rect class="tile" x="246" y="362" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2406;0.2719;0.9813;1" values="1;1;0;0;1"/></rect>
+<g opacity="0"><rect class="hotF" x="44" y="316" width="262" height="84" rx="7"/><text class="lm" x="180" y="384" text-anchor="middle">used least recently</text><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1813;0.1938;0.2625;0.275;1" values="0;0;1;1;0;0"/></g>
+<rect class="store" x="348" y="92" width="260" height="316" rx="10"></rect>
+<text class="l" x="364" y="116" text-anchor="start">Cloud storage</text>
+<text class="m" x="364" y="136" text-anchor="start">every block, in backup files</text>
+<text class="m" x="364" y="160" text-anchor="start">backup file 1</text>
+<rect class="tile" x="364" y="168" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="392.5" y="168" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="421" y="168" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="449.5" y="168" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="478" y="168" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="506.5" y="168" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="535" y="168" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="563.5" y="168" width="25" height="36" rx="3"></rect>
+<text class="m" x="364" y="242" text-anchor="start">backup file 2</text>
+<rect class="tile" x="364" y="250" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="392.5" y="250" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="421" y="250" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="449.5" y="250" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="478" y="250" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="506.5" y="250" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="535" y="250" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="563.5" y="250" width="25" height="36" rx="3"></rect>
+<text class="m" x="364" y="324" text-anchor="start">backup file 3</text>
+<rect class="tile" x="364" y="332" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="392.5" y="332" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="421" y="332" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="449.5" y="332" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="478" y="332" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="506.5" y="332" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="535" y="332" width="25" height="36" rx="3"></rect>
+<rect class="tile" x="563.5" y="332" width="25" height="36" rx="3"></rect>
+<g opacity="0">
+<path id="tr-l1" class="wired" d="M302,211 C330,211 340,186 364,186"/>
+<path id="tr-l2" class="wired" d="M302,379 C330,379 330,350 364,350"/>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.025;0.0438;0.1563;0.175;1" values="0;0;1;1;0;0"/></g>
+<rect class="chip" x="32" y="428" width="300" height="36" rx="18"></rect>
+<text class="mono" x="182" y="451" text-anchor="middle">SELECT … FROM events …</text>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.3688;0.4188;1"><mpath xlink:href="#tr-q"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.365;0.3688;0.4188;0.4263;1" values="0;0;1;1;0;0"/></circle>
+<rect class="badF" x="114" y="362" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4188;0.4281;0.5031;0.5125;1" values="0;0;1;1;0;0"/></rect>
+<text class="sm" x="142" y="384" text-anchor="middle" opacity="0">missing<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.425;0.4344;0.5031;0.5125;1" values="0;0;1;1;0;0"/></text>
+<g opacity="0"><path class="badS" d="M309,439 L323,453 M323,439 L309,453"/><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4375;0.4469;0.5156;0.525;1" values="0;0;1;1;0;0"/></g>
+<rect class="hotF" x="421" y="332" width="82" height="36" rx="3" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5375;0.55;0.6875;0.7;1" values="0;0;1;1;0;0"/></rect>
+<text class="m" x="463.75" y="384" text-anchor="middle" opacity="0">download just this part<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5438;0.5562;0.6875;0.7;1" values="0;0;1;1;0;0"/></text>
+<circle r="7" class="hot dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.5875;0.6625;1"><mpath xlink:href="#tr-g"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5838;0.5875;0.6625;0.67;1" values="0;0;1;1;0;0"/></circle>
+<rect class="okF" x="48" y="362" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6625;0.675;0.9125;0.925;1" values="0;0;1;1;0;0"/></rect>
+<rect class="okF" x="114" y="362" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6688;0.6812;0.9125;0.925;1" values="0;0;1;1;0;0"/></rect>
+<rect class="okF" x="180" y="362" width="56" height="34" rx="5" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.675;0.6875;0.9125;0.925;1" values="0;0;1;1;0;0"/></rect>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.725;0.775;1"><mpath xlink:href="#tr-q"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7212;0.725;0.775;0.7825;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="ok dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="1;1;0;0" keyTimes="0;0.7813;0.8313;1"><mpath xlink:href="#tr-q"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7775;0.7813;0.8313;0.8388;1" values="0;0;1;1;0;0"/></circle>
+<g opacity="0">
+<rect class="okF" x="348" y="428" width="150" height="36" rx="6"></rect>
+<text class="lm" x="423" y="450.5" text-anchor="middle">42 rows</text>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8313;0.8438;0.9625;0.975;1" values="0;0;1;1;0;0"/></g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0;0.0188;0.1563;0.175;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="499" r="11"/><text class="stepnum" x="43" y="503.5" text-anchor="middle">1</text>
+<text class="cap" x="64" y="504">Every block on the server also exists in a backup file in cloud</text>
+<text class="cap" x="64" y="525">storage, at a known spot</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.175;0.1937;0.3313;0.35;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="499" r="11"/><text class="stepnum" x="43" y="503.5" text-anchor="middle">2</text>
+<text class="cap" x="64" y="504">When the server gets too full, the blocks used least recently are</text>
+<text class="cap" x="64" y="525">removed from it. They're still safe in cloud storage</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.35;0.3687;0.5125;0.5313;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="499" r="11"/><text class="stepnum" x="43" y="503.5" text-anchor="middle">3</text>
+<text class="cap" x="64" y="504">A query needs one of those blocks. Postgres finds it missing and stops</text>
+<text class="cap" x="64" y="525">the query</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5313;0.55;0.6938;0.7125;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="499" r="11"/><text class="stepnum" x="43" y="503.5" text-anchor="middle">4</text>
+<text class="cap" x="64" y="504">The server downloads just that part of the backup file, plus the next</text>
+<text class="cap" x="64" y="525">few blocks in case the query needs them too</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7125;0.7313;0.9813;1" values="0;0;1;1;0"/>
+<circle class="stepdot" cx="43" cy="499" r="11"/><text class="stepnum" x="43" y="503.5" text-anchor="middle">5</text>
+<text class="cap" x="64" y="504">It runs the query again, and this time it works. Your app just sees a</text>
+<text class="cap" x="64" y="525">slightly slower answer, so a database can outgrow the server</text>
+</g>
+<line class="track" x1="32" x2="608" y1="576" y2="576"/>
+<line class="prog" x1="32" x2="32" y1="576" y2="576"><animate attributeName="x2" dur="16s" repeatCount="indefinite" values="32;608"/></line>
+</svg>

@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 640 700" width="640" height="700" role="img" aria-labelledby="ov-t ov-d">
+<title id="ov-t">How pglite-s3 works</title>
+<desc id="ov-d">Your app sends a query with a key. A front door checks the key and passes the query to that customer's own database server, where Postgres runs it. The change is saved to durable storage before the answer goes back, so a confirmed write is never lost. A couple of seconds later the new changes are copied to cloud storage as a backup file and the list of backup files is updated. Every customer is separate, and idle ones only cost storage.</desc>
+<style>svg{--bg:#faf9f6;--fg:#1c1c1a;--muted:#6e6c66;--line:#c4c1b8;--box:#ffffff;--store:#f1efe9;--tile:#e7e4dc;--accent:#e8590c;--ok:#2f9e44;--blue:#1971c2;--bad:#e03131;
+font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+@media (prefers-color-scheme:dark){svg{--bg:#141518;--fg:#ececea;--muted:#a3a19b;--line:#4a4d55;--box:#1e2024;--store:#25282e;--tile:#30333a;--accent:#ff8c42;--ok:#51cf66;--blue:#4dabf7;--bad:#ff6b6b}}
+.bg{fill:var(--bg)}
+.box{fill:var(--box);stroke:var(--line);stroke-width:1.3}
+.boxd{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:5 4}
+.store{fill:var(--store);stroke:var(--line);stroke-width:1.3}
+.inner{fill:var(--store);stroke:none}
+.tile{fill:var(--tile);stroke:none}
+.ghost{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:3 3}
+.chip{fill:var(--box);stroke:var(--line);stroke-width:1.2}
+.hotF{fill:var(--accent);fill-opacity:.28;stroke:var(--accent);stroke-width:2}
+.okF{fill:var(--ok);fill-opacity:.25;stroke:var(--ok);stroke-width:2}
+.reqF{fill:var(--blue);fill-opacity:.18;stroke:var(--blue);stroke-width:2}
+.badF{fill:var(--bad);fill-opacity:.2;stroke:var(--bad);stroke-width:2}
+.hotS{fill:none;stroke:var(--accent);stroke-width:2.4}
+.okS{fill:none;stroke:var(--ok);stroke-width:2.4}
+.reqS{fill:none;stroke:var(--blue);stroke-width:2.4}
+.badS{fill:none;stroke:var(--bad);stroke-width:3.2;stroke-linecap:round}
+.wire{fill:none;stroke:var(--line);stroke-width:1.6}
+.wired{fill:none;stroke:var(--accent);stroke-width:1.6;stroke-dasharray:5 4}
+.ahead{fill:var(--line)}
+.dot{stroke:var(--bg);stroke-width:2}
+.req{fill:var(--blue)}.ok{fill:var(--ok)}.hot{fill:var(--accent)}.bad{fill:var(--bad)}.fgf{fill:var(--fg)}
+.h{font-size:21px;font-weight:700;fill:var(--fg)}
+.s{font-size:14px;fill:var(--muted)}
+.l{font-size:15px;font-weight:650;fill:var(--fg)}
+.lm{font-size:13.5px;font-weight:600;fill:var(--fg)}
+.m{font-size:12.5px;fill:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:12px;fill:var(--fg)}
+.monom{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:11.5px;fill:var(--muted)}
+.cap{font-size:14.5px;fill:var(--fg)}
+.sm{font-size:12.5px;fill:var(--fg)}
+.stepdot{fill:var(--accent)}
+.stepnum{font-size:13px;font-weight:700;fill:var(--bg)}
+.track{stroke:var(--line);stroke-width:2;stroke-linecap:round;opacity:.5}
+.prog{stroke:var(--accent);stroke-width:2;stroke-linecap:round}</style>
+<defs><marker id="ov-ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ahead" d="M0,0.5 L10,5 L0,9.5 z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="640" height="700" rx="16"/>
+<text class="h" x="32" y="48">How pglite-s3 works</text>
+<text class="s" x="32" y="72">Every customer gets their own Postgres database, saved and backed up</text>
+<rect class="box" x="180" y="96" width="280" height="56" rx="10"></rect>
+<text class="l" x="320" y="120" text-anchor="middle">Your app</text>
+<text class="m" x="320" y="140" text-anchor="middle">sends SQL, like to any database</text>
+<path id="ov-p1" class="wire" d="M320,152 V194" marker-end="url(#ov-ah)"/>
+<rect class="box" x="180" y="196" width="280" height="56" rx="10"></rect>
+<text class="l" x="320" y="220" text-anchor="middle">Front door (Cloudflare Worker)</text>
+<text class="m" x="320" y="240" text-anchor="middle">checks the key, finds the right database</text>
+<path id="ov-p2a" class="wire" d="M320,252 V276 H122 V298" marker-end="url(#ov-ah)"/>
+<path id="ov-p2b" class="wire" d="M320,252 V298" marker-end="url(#ov-ah)"/>
+<path id="ov-p2c" class="wire" d="M320,252 V276 H518 V298" marker-end="url(#ov-ah)"/>
+<g>
+<rect class="box" x="32" y="300" width="180" height="170" rx="10"></rect>
+<text class="l" x="46" y="326" text-anchor="start">customer: acme</text>
+<text class="m" x="46" y="344" text-anchor="start">its own database server</text>
+<rect class="inner" x="44" y="358" width="156" height="28" rx="6"></rect>
+<text class="lm" x="56" y="377" text-anchor="start">Postgres</text>
+<rect class="inner" x="44" y="392" width="156" height="28" rx="6"></rect>
+<text class="lm" x="56" y="411" text-anchor="start">Fast memory</text>
+<rect class="inner" x="44" y="426" width="156" height="28" rx="6"></rect>
+<text class="lm" x="56" y="445" text-anchor="start">Durable storage</text>
+</g>
+<g opacity="0.62">
+<rect class="box" x="230" y="300" width="180" height="170" rx="10"></rect>
+<text class="l" x="244" y="326" text-anchor="start">customer: globex</text>
+<text class="m" x="244" y="344" text-anchor="start">its own database server</text>
+<rect class="inner" x="242" y="358" width="156" height="28" rx="6"></rect>
+<text class="lm" x="254" y="377" text-anchor="start">Postgres</text>
+<rect class="inner" x="242" y="392" width="156" height="28" rx="6"></rect>
+<text class="lm" x="254" y="411" text-anchor="start">Fast memory</text>
+<rect class="inner" x="242" y="426" width="156" height="28" rx="6"></rect>
+<text class="lm" x="254" y="445" text-anchor="start">Durable storage</text>
+</g>
+<g opacity="0.62">
+<rect class="box" x="428" y="300" width="180" height="170" rx="10"></rect>
+<text class="l" x="442" y="326" text-anchor="start">customer: initech</text>
+<text class="m" x="442" y="344" text-anchor="start">its own database server</text>
+<rect class="inner" x="440" y="358" width="156" height="28" rx="6"></rect>
+<text class="lm" x="452" y="377" text-anchor="start">Postgres</text>
+<rect class="inner" x="440" y="392" width="156" height="28" rx="6"></rect>
+<text class="lm" x="452" y="411" text-anchor="start">Fast memory</text>
+<rect class="inner" x="440" y="426" width="156" height="28" rx="6"></rect>
+<text class="lm" x="452" y="445" text-anchor="start">Durable storage</text>
+</g>
+<path id="ov-p4a" class="wire" d="M122,470 V508" marker-end="url(#ov-ah)"/>
+<path id="ov-p4b" class="wire" d="M320,470 V508" marker-end="url(#ov-ah)"/>
+<path id="ov-p4c" class="wire" d="M518,470 V508" marker-end="url(#ov-ah)"/>
+<rect class="store" x="32" y="510" width="576" height="70" rx="10"></rect>
+<text class="l" x="48" y="538" text-anchor="start">Cloud backup (R2 or S3)</text>
+<text class="m" x="48" y="558" text-anchor="start">a copy of every database</text>
+<rect class="chip" x="286" y="532" width="76" height="26" rx="6"></rect>
+<text class="sm" x="324" y="549.5" text-anchor="middle">file list</text>
+<rect class="chip" x="370" y="532" width="78" height="26" rx="6"></rect>
+<text class="sm" x="409" y="549.5" text-anchor="middle">full copy</text>
+<rect class="chip" x="456" y="532" width="70" height="26" rx="6"></rect>
+<text class="sm" x="491" y="549.5" text-anchor="middle">changes</text>
+<rect class="chip" x="534" y="532" width="64" height="26" rx="6"></rect>
+<text class="sm" x="566" y="549.5" text-anchor="middle">changes</text>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.0214;0.0786;1"><mpath xlink:href="#ov-p1"/></animateMotion><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0171;0.0214;0.0786;0.0871;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.1143;0.1786;1"><mpath xlink:href="#ov-p2a"/></animateMotion><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.11;0.1143;0.1786;0.1871;1" values="0;0;1;1;0;0"/></circle>
+<rect class="reqS" x="42" y="356" width="160" height="32" rx="8" opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1857;0.1964;0.2464;0.2571;1" values="0;0;1;1;0;0"/></rect>
+<rect class="reqS" x="42" y="390" width="160" height="32" rx="8" opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2357;0.2464;0.2893;0.3;1" values="0;0;1;1;0;0"/></rect>
+<rect class="okS" x="42" y="424" width="160" height="32" rx="8" opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.2786;0.2893;0.375;0.3857;1" values="0;0;1;1;0;0"/></rect>
+<circle r="6.5" class="ok dot" opacity="0"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyPoints="1;1;0;0" keyTimes="0;0.35;0.4071;1"><mpath xlink:href="#ov-p2a"/></animateMotion><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3457;0.35;0.4071;0.4157;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="ok dot" opacity="0"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyPoints="1;1;0;0" keyTimes="0;0.4107;0.4571;1"><mpath xlink:href="#ov-p1"/></animateMotion><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4064;0.4107;0.4571;0.4657;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="hot dot" opacity="0"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.5;0.5714;1"><mpath xlink:href="#ov-p4a"/></animateMotion><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4957;0.5;0.5714;0.58;1" values="0;0;1;1;0;0"/></circle>
+<rect class="hotS" x="531" y="529" width="70" height="32" rx="9" opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5714;0.5821;0.6607;0.6714;1" values="0;0;1;1;0;0"/></rect>
+<rect class="hotS" x="283" y="529" width="82" height="32" rx="9" opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6429;0.6536;0.7179;0.7286;1" values="0;0;1;1;0;0"/></rect>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.7429;0.7857;1"><mpath xlink:href="#ov-p1"/></animateMotion><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7386;0.7429;0.7857;0.7943;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.7893;0.8357;1"><mpath xlink:href="#ov-p2b"/></animateMotion><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.785;0.7893;0.8357;0.8443;1" values="0;0;1;1;0;0"/></circle>
+<rect class="reqS" x="240" y="356" width="160" height="32" rx="8" opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8357;0.8464;0.875;0.8857;1" values="0;0;1;1;0;0"/></rect>
+<circle r="6.5" class="ok dot" opacity="0"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyPoints="1;1;0;0" keyTimes="0;0.8857;0.9286;1"><mpath xlink:href="#ov-p2b"/></animateMotion><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8814;0.8857;0.9286;0.9371;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="ok dot" opacity="0"><animateMotion dur="14s" repeatCount="indefinite" calcMode="linear" keyPoints="1;1;0;0" keyTimes="0;0.9286;0.9714;1"><mpath xlink:href="#ov-p1"/></animateMotion><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.9243;0.9286;0.9714;0.98;1" values="0;0;1;1;0;0"/></circle>
+<g opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0;0.0214;0.0857;0.1071;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="609" r="11"/><text class="stepnum" x="43" y="613.5" text-anchor="middle">1</text>
+<text class="cap" x="64" y="614">Your app sends a query, with a key that says which customer it's for</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1071;0.1286;0.1643;0.1857;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="609" r="11"/><text class="stepnum" x="43" y="613.5" text-anchor="middle">2</text>
+<text class="cap" x="64" y="614">The front door checks the key and passes the query to that customer's</text>
+<text class="cap" x="64" y="635">own database server</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1857;0.2071;0.3286;0.35;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="609" r="11"/><text class="stepnum" x="43" y="613.5" text-anchor="middle">3</text>
+<text class="cap" x="64" y="614">Postgres runs the query. Any change is saved to durable storage before</text>
+<text class="cap" x="64" y="635">the answer goes back, so a confirmed write is never lost</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.35;0.3714;0.4643;0.4857;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="609" r="11"/><text class="stepnum" x="43" y="613.5" text-anchor="middle">4</text>
+<text class="cap" x="64" y="614">The answer goes back to your app. Recently used data stays in fast</text>
+<text class="cap" x="64" y="635">memory, so the next query is quick</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.4857;0.5071;0.7143;0.7357;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="609" r="11"/><text class="stepnum" x="43" y="613.5" text-anchor="middle">5</text>
+<text class="cap" x="64" y="614">A couple of seconds later, the new changes are copied to cloud storage</text>
+<text class="cap" x="64" y="635">as a backup file, and the file list is updated to include it</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="14s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7357;0.7571;0.9786;1" values="0;0;1;1;0"/>
+<circle class="stepdot" cx="43" cy="609" r="11"/><text class="stepnum" x="43" y="613.5" text-anchor="middle">6</text>
+<text class="cap" x="64" y="614">Every customer is completely separate: their own database, storage and</text>
+<text class="cap" x="64" y="635">backups. Idle ones only cost storage</text>
+</g>
+<line class="track" x1="32" x2="608" y1="686" y2="686"/>
+<line class="prog" x1="32" x2="32" y1="686" y2="686"><animate attributeName="x2" dur="14s" repeatCount="indefinite" values="32;608"/></line>
+</svg>

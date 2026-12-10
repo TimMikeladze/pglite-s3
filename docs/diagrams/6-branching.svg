@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 640 630" width="640" height="630" role="img" aria-labelledby="br-t br-d">
+<title id="br-t">Copying a database instantly</title>
+<desc id="br-d">acme's file list points at the backup files that make up its database. Making a copy writes a new file list that points at the same files, so nothing is duplicated. It also leaves a note on the original so the shared files are not deleted. When the copy is first used it downloads only the data it reads. New changes to the copy are saved under its own name. Later the copy can be made independent: it copies the shared files and removes the note.</desc>
+<style>svg{--bg:#faf9f6;--fg:#1c1c1a;--muted:#6e6c66;--line:#c4c1b8;--box:#ffffff;--store:#f1efe9;--tile:#e7e4dc;--accent:#e8590c;--ok:#2f9e44;--blue:#1971c2;--bad:#e03131;
+font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+@media (prefers-color-scheme:dark){svg{--bg:#141518;--fg:#ececea;--muted:#a3a19b;--line:#4a4d55;--box:#1e2024;--store:#25282e;--tile:#30333a;--accent:#ff8c42;--ok:#51cf66;--blue:#4dabf7;--bad:#ff6b6b}}
+.bg{fill:var(--bg)}
+.box{fill:var(--box);stroke:var(--line);stroke-width:1.3}
+.boxd{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:5 4}
+.store{fill:var(--store);stroke:var(--line);stroke-width:1.3}
+.inner{fill:var(--store);stroke:none}
+.tile{fill:var(--tile);stroke:none}
+.ghost{fill:none;stroke:var(--line);stroke-width:1.3;stroke-dasharray:3 3}
+.chip{fill:var(--box);stroke:var(--line);stroke-width:1.2}
+.hotF{fill:var(--accent);fill-opacity:.28;stroke:var(--accent);stroke-width:2}
+.okF{fill:var(--ok);fill-opacity:.25;stroke:var(--ok);stroke-width:2}
+.reqF{fill:var(--blue);fill-opacity:.18;stroke:var(--blue);stroke-width:2}
+.badF{fill:var(--bad);fill-opacity:.2;stroke:var(--bad);stroke-width:2}
+.hotS{fill:none;stroke:var(--accent);stroke-width:2.4}
+.okS{fill:none;stroke:var(--ok);stroke-width:2.4}
+.reqS{fill:none;stroke:var(--blue);stroke-width:2.4}
+.badS{fill:none;stroke:var(--bad);stroke-width:3.2;stroke-linecap:round}
+.wire{fill:none;stroke:var(--line);stroke-width:1.6}
+.wired{fill:none;stroke:var(--accent);stroke-width:1.6;stroke-dasharray:5 4}
+.ahead{fill:var(--line)}
+.dot{stroke:var(--bg);stroke-width:2}
+.req{fill:var(--blue)}.ok{fill:var(--ok)}.hot{fill:var(--accent)}.bad{fill:var(--bad)}.fgf{fill:var(--fg)}
+.h{font-size:21px;font-weight:700;fill:var(--fg)}
+.s{font-size:14px;fill:var(--muted)}
+.l{font-size:15px;font-weight:650;fill:var(--fg)}
+.lm{font-size:13.5px;font-weight:600;fill:var(--fg)}
+.m{font-size:12.5px;fill:var(--muted)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:12px;fill:var(--fg)}
+.monom{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-size:11.5px;fill:var(--muted)}
+.cap{font-size:14.5px;fill:var(--fg)}
+.sm{font-size:12.5px;fill:var(--fg)}
+.stepdot{fill:var(--accent)}
+.stepnum{font-size:13px;font-weight:700;fill:var(--bg)}
+.track{stroke:var(--line);stroke-width:2;stroke-linecap:round;opacity:.5}
+.prog{stroke:var(--accent);stroke-width:2;stroke-linecap:round}</style>
+<defs><marker id="br-ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="ahead" d="M0,0.5 L10,5 L0,9.5 z"/></marker><path id="br-f1" d="M115,282 V428 H440 V440"/><path id="br-f2" d="M276,282 V424 H470 V440"/><path id="br-w" d="M378,440 V282"/><path id="br-c0" d="M115,282 V292 H378 V352"/><path id="br-c1" d="M209,282 V296 H462 V352"/><path id="br-c2" d="M279,282 V296 H546 V352"/></defs>
+<rect class="bg" x="0" y="0" width="640" height="630" rx="16"/>
+<text class="h" x="32" y="48">Copying a database instantly</text>
+<text class="s" x="32" y="72">A copy shares the original's backup files instead of duplicating them</text>
+<rect class="store" x="32" y="92" width="576" height="326" rx="10"></rect>
+<text class="l" x="48" y="116" text-anchor="start">Cloud storage</text>
+<text class="m" x="60" y="146" text-anchor="start">acme (original)</text>
+<text class="m" x="340" y="146" text-anchor="start">acme-pr-142 (copy)</text>
+<line class="wire" x1="324" x2="324" y1="132" y2="404" stroke-dasharray="4 4"/>
+<rect class="box" x="60" y="158" width="110" height="42" rx="6"></rect>
+<text class="lm" x="115" y="183.5" text-anchor="middle">file list</text>
+<path id="br-ph60" class="wire" d="M115,200 V214 H115 V232" marker-end="url(#br-ah)"/>
+<path id="br-ph178" class="wire" d="M115,200 V214 H209 V232" marker-end="url(#br-ah)"/>
+<path id="br-ph248" class="wire" d="M115,200 V214 H279 V232" marker-end="url(#br-ah)"/>
+<rect class="chip" x="60" y="234" width="110" height="48" rx="6"></rect>
+<text class="sm" x="115" y="262.5" text-anchor="middle">full copy</text>
+<rect class="chip" x="178" y="234" width="62" height="48" rx="6"></rect>
+<text class="sm" x="209" y="262.5" text-anchor="middle">changes</text>
+<rect class="chip" x="248" y="234" width="62" height="48" rx="6"></rect>
+<text class="sm" x="279" y="262.5" text-anchor="middle">changes</text>
+<rect class="reqS" x="57" y="155" width="116" height="48" rx="9" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.0188;0.0594;0.1;1" values="0;0;1;0;0"/></rect>
+<g opacity="0">
+<rect class="box" x="340" y="158" width="110" height="42" rx="6"></rect>
+<text class="lm" x="395" y="183.5" text-anchor="middle">file list</text>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1813;0.1969;0.9719;0.9875;1" values="0;0;1;1;0;0"/></g>
+<g opacity="0">
+<path id="br-fh60" class="wired" d="M395,200 V222 H158 V232" marker-end="url(#br-ah)"/>
+<path id="br-fh178" class="wired" d="M395,200 V222 H228 V232" marker-end="url(#br-ah)"/>
+<path id="br-fh248" class="wired" d="M395,200 V222 H298 V232" marker-end="url(#br-ah)"/>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1813;0.2;0.8813;0.9;1" values="0;0;1;1;0;0"/></g>
+<rect class="hotS" x="337" y="155" width="116" height="48" rx="9" opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1813;0.2281;0.275;1" values="0;0;1;0;0"/></rect>
+<g opacity="0">
+<rect class="hotF" x="60" y="304" width="248" height="32" rx="6"></rect>
+<text class="sm" x="184" y="324.5" text-anchor="middle">note: acme-pr-142 still uses these</text>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.3375;0.3563;0.8688;0.9;1" values="0;0;1;1;0;0"/></g>
+<g opacity="0">
+<rect class="okF" x="340" y="234" width="130" height="48" rx="6"></rect>
+<text class="sm" x="405" y="262.5" text-anchor="middle">its own changes</text>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6875;0.7031;0.9719;0.9875;1" values="0;0;1;1;0;0"/></g>
+<g opacity="0">
+<rect class="okF" x="340" y="352" width="76" height="32" rx="6"></rect>
+<text class="sm" x="378" y="372.5" text-anchor="middle">full copy</text>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8375;0.8531;0.9719;0.9875;1" values="0;0;1;1;0;0"/></g>
+<g opacity="0">
+<rect class="okF" x="424" y="352" width="76" height="32" rx="6"></rect>
+<text class="sm" x="462" y="372.5" text-anchor="middle">changes</text>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8531;0.8688;0.9719;0.9875;1" values="0;0;1;1;0;0"/></g>
+<g opacity="0">
+<rect class="okF" x="508" y="352" width="76" height="32" rx="6"></rect>
+<text class="sm" x="546" y="372.5" text-anchor="middle">changes</text>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8688;0.8844;0.9719;0.9875;1" values="0;0;1;1;0;0"/></g>
+<text class="m" x="340" y="340" text-anchor="start" opacity="0">its own copies, after detach()<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.825;0.8406;0.9719;0.9875;1" values="0;0;1;1;0;0"/></text>
+<rect class="box" x="32" y="440" width="280" height="66" rx="10"></rect>
+<text class="l" x="48" y="466" text-anchor="start">acme's server</text>
+<text class="m" x="48" y="486" text-anchor="start">keeps working as usual</text>
+<g opacity="0">
+<rect class="box" x="328" y="440" width="280" height="66" rx="10"></rect>
+<text class="l" x="344" y="466" text-anchor="start">acme-pr-142's server</text>
+<text class="m" x="344" y="486" text-anchor="start">loads data only when it's needed</text>
+<animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.475;0.4906;0.9719;0.9875;1" values="0;0;1;1;0;0"/></g>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.5125;0.575;1"><mpath xlink:href="#br-f1"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.5087;0.5125;0.575;0.5825;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="req dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.5438;0.6;1"><mpath xlink:href="#br-f2"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.54;0.5438;0.6;0.6075;1" values="0;0;1;1;0;0"/></circle>
+<circle r="6.5" class="hot dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.65;0.6875;1"><mpath xlink:href="#br-w"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6463;0.65;0.6875;0.695;1" values="0;0;1;1;0;0"/></circle>
+<circle r="5.5" class="ok dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.8;0.8375;1"><mpath xlink:href="#br-c0"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7963;0.8;0.8375;0.845;1" values="0;0;1;1;0;0"/></circle>
+<circle r="5.5" class="ok dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.8156;0.8531;1"><mpath xlink:href="#br-c1"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8119;0.8156;0.8531;0.8606;1" values="0;0;1;1;0;0"/></circle>
+<circle r="5.5" class="ok dot" opacity="0"><animateMotion dur="16s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;0.8313;0.8688;1"><mpath xlink:href="#br-c2"/></animateMotion><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.8275;0.8313;0.8688;0.8763;1" values="0;0;1;1;0;0"/></circle>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0;0.0188;0.1438;0.1625;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="539" r="11"/><text class="stepnum" x="43" y="543.5" text-anchor="middle">1</text>
+<text class="cap" x="64" y="544">acme's file list points at the backup files that make up its database</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.1625;0.1813;0.3063;0.325;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="539" r="11"/><text class="stepnum" x="43" y="543.5" text-anchor="middle">2</text>
+<text class="cap" x="64" y="544">Making a copy just writes a new file list pointing at the same files.</text>
+<text class="cap" x="64" y="565">Nothing is duplicated, so even a huge database copies in seconds</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.325;0.3438;0.4563;0.475;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="539" r="11"/><text class="stepnum" x="43" y="543.5" text-anchor="middle">3</text>
+<text class="cap" x="64" y="544">It also leaves a note on the original: don't delete these files, the</text>
+<text class="cap" x="64" y="565">copy still needs them</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.475;0.4938;0.6187;0.6375;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="539" r="11"/><text class="stepnum" x="43" y="543.5" text-anchor="middle">4</text>
+<text class="cap" x="64" y="544">When the copy is first used, it downloads only the data it actually</text>
+<text class="cap" x="64" y="565">reads</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.6375;0.6563;0.7687;0.7875;1" values="0;0;1;1;0;0"/>
+<circle class="stepdot" cx="43" cy="539" r="11"/><text class="stepnum" x="43" y="543.5" text-anchor="middle">5</text>
+<text class="cap" x="64" y="544">New changes to the copy are saved under its own name. The original</text>
+<text class="cap" x="64" y="565">never sees them</text>
+</g>
+<g opacity="0"><animate attributeName="opacity" dur="16s" repeatCount="indefinite" calcMode="linear" keyTimes="0;0.7875;0.8063;0.9813;1" values="0;0;1;1;0"/>
+<circle class="stepdot" cx="43" cy="539" r="11"/><text class="stepnum" x="43" y="543.5" text-anchor="middle">6</text>
+<text class="cap" x="64" y="544">Later, the copy can be made fully independent with detach(): it copies</text>
+<text class="cap" x="64" y="565">the shared files and removes the note</text>
+</g>
+<line class="track" x1="32" x2="608" y1="616" y2="616"/>
+<line class="prog" x1="32" x2="32" y1="616" y2="616"><animate attributeName="x2" dur="16s" repeatCount="indefinite" values="32;608"/></line>
+</svg>
