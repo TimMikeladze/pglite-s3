@@ -13,20 +13,30 @@ import { decodeChunkInto, encodeChunk, TAG_RAW, type ChunkCodec } from "./codec"
  *   fs_meta(k, v)                           counters + replication state
  *
  * Durability & ordering
- *   Writes land in an in-memory chunk cache. `flush()` writes every dirty chunk and node in one
- *   SQLite transaction, so storage always holds a crash-consistent image of PGDATA (Postgres's
- *   own WAL-before-data ordering is preserved because nothing is ever flushed partially).
- *   PGlite calls syncToFs() after every query, and metadata operations (unlink/rename/truncate)
- *   flush first, so on-disk state follows program order.
+ *   Writes land in an in-memory chunk cache. `flush()` writes dirty chunks and nodes in one
+ *   SQLite transaction, so storage always holds a crash-consistent image of PGDATA. The sync
+ *   after each query persists WAL and may leave data-file chunks dirty (deferDataWrites):
+ *   storage then holds WAL that is ahead of the data pages, which is exactly what Postgres
+ *   recovers from (WAL before data is preserved; pages are never torn because a page never
+ *   spans chunks). Metadata operations (unlink/rename/truncate) and cuts flush everything
+ *   first, so on-disk state follows program order.
+ *
+ * Billing (Cloudflare charges per SQLite row written, index entries included)
+ *   A commit writes one row: the WAL chunk. No secondary index on fs_chunk, mtime-only node
+ *   changes stay in memory, and data pages written back by Postgres coalesce in the cache.
  *
  * Replication cuts
  *   Every chunk row carries `ver`, the value of a counter at the time it was flushed.
  *   `beginCut()` flushes, then bumps the counter: chunks with ver in (lo, hi] form a consistent
  *   delta. While a cut is open, any chunk in that range that is about to be overwritten or
  *   deleted is first copied to fs_cow, so the cut can be streamed out across many awaits.
+ *   There is no index on ver: incremental cuts read the chunks noted as written since the last
+ *   cut (`written`); the first cut after load or a restore scans fs_chunk instead.
  */
 
 export const CHUNK_SIZE = 64 * 1024;
+/** Rewritten at the end of every checkpoint, after the data pages the checkpoint covers. */
+const PG_CONTROL = "/global/pg_control";
 const S_IFDIR = 0o040000;
 const S_IFREG = 0o100000;
 
@@ -65,6 +75,13 @@ export interface DOStorageFSOptions {
   maxDirtyBytes?: number;
   /** Called after every flush that persisted changes. */
   onFlush?: () => void;
+  /**
+   * Let the sync after each query persist only WAL (default true). Data pages wait, coalescing
+   * repeated write-backs of the same chunk, until a checkpoint completes, the dirty limit is hit,
+   * or a metadata operation or replication cut flushes everything. Safe because Postgres writes
+   * WAL before the pages it covers and redoes them from the last checkpoint after a crash.
+   */
+  deferDataWrites?: boolean;
   /** Compress chunks at rest (e.g. createZstdCodec()). Can be added to an existing database. */
   codec?: ChunkCodec;
   debug?: boolean;
@@ -143,6 +160,8 @@ const isZero = (d: Uint8Array, len: number): boolean => {
   return true;
 };
 const ckey = (fid: number, idx: number) => fid * 1_000_000_000 + idx; // idx < 1e9 chunks (64TB/file)
+/** Past this many chunks written between cuts, stop tracking them and let the next cut scan. */
+const MAX_TRACKED = 100_000;
 
 export class DOStorageFS extends BaseFilesystem {
   readonly storage: SyncStorage;
@@ -162,6 +181,27 @@ export class DOStorageFS extends BaseFilesystem {
   private cowSaved = new Set<number>();
   private readonly cacheLimit: number;
   private readonly dirtyLimit: number;
+  private readonly deferData: boolean;
+  /**
+   * pg_control was written: a checkpoint finished. pg_control is a deferred file itself, so it
+   * can never persist ahead of the pages the checkpoint covers; flushing everything at the next
+   * sync just makes the checkpoint count promptly, so crash recovery replays less WAL.
+   */
+  private barrierDirty = false;
+  /**
+   * Chunk rows written since cuts started being tracked (chunk key -> ver), so an
+   * incremental cut reads exactly those instead of scanning fs_chunk: there is no index on ver,
+   * and Cloudflare bills every row a scan reads. Complete for versions above `trackedFrom`.
+   * Off (Infinity) until a cut has scanned once: chunks written before this instance started,
+   * bulk restores and overflow are only found by scanning.
+   */
+  private written = new Map<number, number>();
+  /** Chunk bytes written to fs_chunk so far (monotonic), for storedBytesAtMost(). */
+  private writtenBytes = 0;
+  private measured: { bytes: number; written: number } | null = null;
+  private trackedFrom = Infinity;
+  /** The open cut's live chunks in (fid, idx) order, when tracking covered it. */
+  private cutKeys: { fid: number; idx: number }[] | null = null;
   private readonly onFlush?: () => void;
   readonly codec?: ChunkCodec;
   private misses = new Map<number, { fid: number; idx: number }>();
@@ -187,6 +227,7 @@ export class DOStorageFS extends BaseFilesystem {
     this.cacheLimit = Math.max(1, Math.floor((opts.cacheBytes ?? 16 * 2 ** 20) / CHUNK_SIZE));
     this.dirtyLimit = Math.max(1, Math.floor((opts.maxDirtyBytes ?? 8 * 2 ** 20) / CHUNK_SIZE));
     this.onFlush = opts.onFlush;
+    this.deferData = opts.deferDataWrites ?? true;
     this.codec = opts.codec;
     this.load();
   }
@@ -197,7 +238,8 @@ export class DOStorageFS extends BaseFilesystem {
     const sql = this.storage.sql;
     sql.exec(`CREATE TABLE IF NOT EXISTS fs_node(path TEXT PRIMARY KEY, fid INTEGER NOT NULL, mode INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL)`);
     sql.exec(`CREATE TABLE IF NOT EXISTS fs_chunk(fid INTEGER NOT NULL, idx INTEGER NOT NULL, ver INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(fid, idx)) WITHOUT ROWID`);
-    sql.exec(`CREATE INDEX IF NOT EXISTS fs_chunk_ver ON fs_chunk(ver)`);
+    // No index on ver: every chunk write would pay for a second row. Cuts scan in key order.
+    sql.exec(`DROP INDEX IF EXISTS fs_chunk_ver`);
     sql.exec(`CREATE TABLE IF NOT EXISTS fs_cow(fid INTEGER NOT NULL, idx INTEGER NOT NULL, ver INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(fid, idx)) WITHOUT ROWID`);
     sql.exec(`CREATE TABLE IF NOT EXISTS fs_meta(k TEXT PRIMARY KEY, v)`);
     // Tiering: where committed chunks live in object storage (pack ids index fs_pack).
@@ -446,7 +488,7 @@ export class DOStorageFS extends BaseFilesystem {
    * pending, so the journal always holds a consistent state.
    */
   get journalNeedsAppend() {
-    this.flush();
+    this.flush(true);
     return this.jWal;
   }
 
@@ -457,7 +499,7 @@ export class DOStorageFS extends BaseFilesystem {
    * older state reproduces this one (chunks: highest version wins; nodes: last record wins).
    */
   takeJournal(): JournalRecord | null {
-    this.flush();
+    this.flush(true);
     if (!this.journalPending) return null;
     const sql = this.storage.sql;
     const chunks: CutChunk[] = [];
@@ -710,6 +752,8 @@ export class DOStorageFS extends BaseFilesystem {
           }
         }
         sql.exec(`INSERT OR IGNORE INTO fs_chunk(fid, idx, ver, data) VALUES (?, ?, ?, ?)`, c.fid, c.idx, c.ver, data);
+        this.writtenBytes += data.length;
+        this.noteWritten(c.fid, c.idx, c.ver);
         n++;
       }
     });
@@ -856,11 +900,33 @@ export class DOStorageFS extends BaseFilesystem {
     );
   }
 
+  // ---------------------------------------------------------------- written-chunk tracking
+
+  private noteWritten(fid: number, idx: number, ver: number) {
+    // Off, or already covered (fetched copies of shipped chunks): no cut will need it.
+    if (ver <= this.trackedFrom) return;
+    const k = ckey(fid, idx);
+    if (this.written.size >= MAX_TRACKED && !this.written.has(k)) return this.untrack();
+    this.written.set(k, ver);
+  }
+
+  /** Rows were written without being noted (restores): the next cut scans. */
+  private untrack() {
+    this.trackedFrom = Infinity;
+    this.written.clear();
+  }
+
   // ---------------------------------------------------------------- flush
 
-  /** Persist all dirty chunks and nodes in one transaction. */
-  flush() {
+  /**
+   * Persist dirty chunks and nodes in one transaction. `sync` is the durability point after a
+   * query: it may leave data-file chunks dirty (see deferDataWrites), never WAL.
+   */
+  flush(sync = false) {
     if (this.dirtyCount === 0 && this.dirtyNodes.size === 0) return;
+    const partial = sync && this.deferData && !this.barrierDirty;
+    let cleaned = 0;
+    let wrote = false;
     this.tx(() => {
       const sql = this.storage.sql;
       for (const e of this.cache.values()) {
@@ -868,34 +934,47 @@ export class DOStorageFS extends BaseFilesystem {
         const n = this.fidIndex.get(e.fid);
         if (!n) {
           e.dirty = false; // file was removed: never persist orphan chunks
+          cleaned++;
           continue;
         }
+        const wal = n.path.startsWith("/pg_wal/");
+        if (partial && !wal) continue;
         const len = Math.max(0, Math.min(CHUNK_SIZE, n.size - e.idx * CHUNK_SIZE));
         this.cowChunk(e.fid, e.idx);
+        const data = isZero(e.data, len) ? EMPTY : this.encode(e.data.subarray(0, len));
         sql.exec(
           `INSERT INTO fs_chunk(fid, idx, ver, data) VALUES (?, ?, ?, ?)
            ON CONFLICT(fid, idx) DO UPDATE SET ver=excluded.ver, data=excluded.data`,
-          e.fid, e.idx, this.ver, isZero(e.data, len) ? EMPTY : this.encode(e.data.subarray(0, len)),
+          e.fid, e.idx, this.ver, data,
         );
+        this.writtenBytes += data.length;
+        this.noteWritten(e.fid, e.idx, this.ver);
         if (this.journaling) {
           this.jChunks.add(ckey(e.fid, e.idx));
-          if (n.path.startsWith("/pg_wal/")) this.jWal = true;
+          if (wal) this.jWal = true;
         }
         e.dirty = false;
+        cleaned++;
+        wrote = true;
         this.stats.chunkWrites++;
         this.noteChange();
       }
       for (const p of this.dirtyNodes) {
         const n = this.nodes.get(p);
         if (n) this.persistNode(n);
+        wrote = true;
       }
     });
-    this.dirtyCount = 0;
+    this.dirtyCount -= cleaned;
+    if (!partial) {
+      this.dirtyCount = 0;
+      this.barrierDirty = false;
+    }
     this.dirtyNodes.clear();
+    if (!wrote) return;
     this.stats.flushes++;
     this.onFlush?.();
   }
-
 
   // ---------------------------------------------------------------- replication cuts
 
@@ -956,6 +1035,22 @@ export class DOStorageFS extends BaseFilesystem {
       }
     });
     this.cowSaved.clear();
+    if (lo >= this.trackedFrom) {
+      // Everything written in (lo, hi] was noted: read just those chunks.
+      const keys: { fid: number; idx: number }[] = [];
+      for (const [k, ver] of this.written) {
+        if (ver <= lo) this.written.delete(k);
+        else if (ver <= hi) keys.push({ fid: Math.floor(k / 1_000_000_000), idx: k % 1_000_000_000 });
+      }
+      keys.sort((a, b) => a.fid - b.fid || a.idx - b.idx);
+      this.cutKeys = keys;
+      this.trackedFrom = lo; // still complete above lo; nothing at or below it is needed again
+    } else {
+      // This cut scans, so it covers everything up to hi; note what is written from here on.
+      this.cutKeys = null;
+      this.written.clear();
+      this.trackedFrom = hi;
+    }
     return { lo, hi, nodes: this.listNodes() };
   }
 
@@ -978,6 +1073,34 @@ export class DOStorageFS extends BaseFilesystem {
     const chunks: CutChunk[] = [];
     let bytes = 0;
     let cur = { ...cursor };
+    if (cur.phase === 0 && this.cutKeys) {
+      const keys = this.cutKeys;
+      let i = 0;
+      let j = keys.length;
+      while (i < j) {
+        const m = (i + j) >> 1;
+        const k = keys[m];
+        if (k.fid < cur.fid || (k.fid === cur.fid && k.idx <= cur.idx)) i = m + 1;
+        else j = m;
+      }
+      for (; i < keys.length; i++) {
+        const k = keys[i];
+        cur = { phase: 0, fid: k.fid, idx: k.idx };
+        const r = this.storage.sql
+          .exec<{ ver: number; data: unknown }>(
+            `SELECT ver, data FROM fs_chunk c WHERE fid=? AND idx=? AND ver>? AND ver<=?
+             AND NOT EXISTS (SELECT 1 FROM fs_cut_loc r WHERE r.fid=c.fid AND r.idx=c.idx AND r.ver=c.ver)`,
+            k.fid, k.idx, lo, hi,
+          )
+          .toArray()[0];
+        if (!r) continue; // rewritten since (its old version is in fs_cow) or removed
+        const data = blob(r.data).slice();
+        chunks.push({ fid: k.fid, idx: k.idx, ver: Number(r.ver), data });
+        bytes += data.length + 16;
+        if (bytes >= maxBytes) return { chunks, next: cur };
+      }
+      cur = { phase: 1, fid: -1, idx: -1 };
+    }
     while (true) {
       const table = cur.phase === 0 ? "fs_chunk" : "fs_cow";
       const rows = this.storage.sql
@@ -1003,6 +1126,7 @@ export class DOStorageFS extends BaseFilesystem {
   }
 
   endCut() {
+    this.cutKeys = null;
     this.tx(() => {
       this.cut = null;
       this.setMeta("cut", null);
@@ -1016,7 +1140,18 @@ export class DOStorageFS extends BaseFilesystem {
   /** Bytes stored (approximate): chunk payloads. */
   storedBytes(): number {
     const r = this.storage.sql.exec<{ b: number }>(`SELECT COALESCE(SUM(LENGTH(data)),0) AS b FROM fs_chunk`).toArray()[0];
-    return Number(r?.b ?? 0);
+    const b = Number(r?.b ?? 0);
+    this.measured = { bytes: b, written: this.writtenBytes };
+    return b;
+  }
+
+  /**
+   * An upper bound on storedBytes() without scanning fs_chunk (a scan reads, and on Cloudflare
+   * bills, every row): the last measurement plus every chunk byte written since.
+   */
+  storedBytesAtMost(): number {
+    if (!this.measured) return this.storedBytes();
+    return this.measured.bytes + (this.writtenBytes - this.measured.written);
   }
 
   // ---------------------------------------------------------------- restore (used by replication)
@@ -1027,6 +1162,7 @@ export class DOStorageFS extends BaseFilesystem {
    */
   restoreChunks(chunks: CutChunk[], fmt = this.fmt, o: { replaceEqual?: boolean } = {}) {
     const sql = this.storage.sql;
+    if (chunks.length) this.untrack();
     for (const c of chunks) {
       if (fmt !== this.fmt && c.data.length) {
         if (fmt === 1) c.data = this.encode(c.data); // raw -> tagged
@@ -1042,6 +1178,7 @@ export class DOStorageFS extends BaseFilesystem {
          WHERE excluded.ver > fs_chunk.ver OR (? AND excluded.ver = fs_chunk.ver)`,
         c.fid, c.idx, c.ver, c.data, o.replaceEqual ? 1 : 0,
       );
+      this.writtenBytes += c.data.length;
     }
   }
 
@@ -1116,7 +1253,7 @@ export class DOStorageFS extends BaseFilesystem {
   // ---------------------------------------------------------------- PGlite Filesystem hooks
 
   async syncToFs(_relaxedDurability?: boolean) {
-    this.flush();
+    this.flush(true);
   }
 
   async closeFs() {
@@ -1216,10 +1353,12 @@ export class DOStorageFS extends BaseFilesystem {
       ? new Uint8Array(buffer.buffer, buffer.byteOffset + offset, length)
       : new Uint8Array(buffer as unknown as ArrayBuffer, offset, length);
     // Grow the logical size first: a flush triggered mid-write trims chunks to n.size.
-    if (position + length > n.size) n.size = position + length;
-    n.mtime = Date.now();
+    const grew = position + length > n.size;
+    if (grew) n.size = position + length;
+    n.mtime = Date.now(); // in memory only: Postgres does not depend on it, and persisting it costs a row per write
     if (!this.isLive(n)) return length; // unlinked while open: discard (like writing to a deleted file)
-    this.dirtyNodes.add(n.path);
+    if (grew) this.dirtyNodes.add(n.path);
+    if (n.path === PG_CONTROL) this.barrierDirty = true;
     let done = 0;
     while (done < length) {
       const pos = position + done;
@@ -1363,6 +1502,7 @@ export class DOStorageFS extends BaseFilesystem {
              ON CONFLICT(fid, idx) DO UPDATE SET ver=excluded.ver, data=excluded.data`,
             n.fid, i, this.ver, new Uint8Array(0),
           );
+          this.noteWritten(n.fid, i, this.ver);
           if (this.journaling) this.jChunks.add(ckey(n.fid, i));
         }
       }

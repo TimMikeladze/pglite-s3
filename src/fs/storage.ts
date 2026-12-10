@@ -14,15 +14,40 @@ export interface SyncSqlStorage {
 export interface SyncStorage {
   sql: SyncSqlStorage;
   transactionSync<T>(fn: () => T): T;
+  /** Billed SQLite rows so far, where the backend reports them (Durable Objects). */
+  billing?: { rowsRead: number; rowsWritten: number };
 }
 
-/** Durable Object storage → SyncStorage. */
+type DOCursor = { toArray(): any[]; rowsRead?: number; rowsWritten?: number };
+
+/** Durable Object storage → SyncStorage. Counts billed rows from the cursors. */
 export function fromDurableObjectStorage(storage: {
-  sql: { exec(q: string, ...b: any[]): { toArray(): any[] } };
+  sql: { exec(q: string, ...b: any[]): DOCursor };
   transactionSync<T>(fn: () => T): T;
 }): SyncStorage {
+  const billing = { rowsRead: 0, rowsWritten: 0 };
   return {
-    sql: { exec: (q, ...b) => storage.sql.exec(q, ...b) as any },
+    billing,
+    sql: {
+      exec: (q, ...b) => {
+        const c = storage.sql.exec(q, ...b);
+        // Writes without RETURNING are complete once exec returns; reads finish in toArray().
+        let r = c.rowsRead ?? 0;
+        let w = c.rowsWritten ?? 0;
+        billing.rowsRead += r;
+        billing.rowsWritten += w;
+        return {
+          toArray: () => {
+            const rows = c.toArray();
+            billing.rowsRead += (c.rowsRead ?? 0) - r;
+            billing.rowsWritten += (c.rowsWritten ?? 0) - w;
+            r = c.rowsRead ?? 0;
+            w = c.rowsWritten ?? 0;
+            return rows;
+          },
+        } as any;
+      },
+    },
     transactionSync: (fn) => storage.transactionSync(fn),
   };
 }

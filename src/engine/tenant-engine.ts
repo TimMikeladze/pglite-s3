@@ -405,6 +405,9 @@ export class TenantEngine {
       this.active++;
       try {
         const v = await fn(pg);
+        // PGlite skips its sync after the COMMIT of pg.transaction(): without this, a transaction
+        // would sit in memory until the next query, and be lost if the object were evicted first.
+        this.fs!.flush(true);
         // Acknowledge only once the commit is durable (a no-op without a journal).
         await this.durable();
         return v;
@@ -481,6 +484,8 @@ export class TenantEngine {
     const fs = this.fs;
     if (!fs || !this.rep || fs.openCut || (!fs.tiered && force === undefined)) return { freed: 0, chunks: 0 };
     if (force === undefined) {
+      // Scan (billed per row read on Cloudflare) only when the bound says the watermark is near.
+      if (fs.storedBytesAtMost() <= this.localMaxBytes) return { freed: 0, chunks: 0 };
       if (Date.now() - this.lastSizeCheck < 30_000) return { freed: 0, chunks: 0 };
       this.lastSizeCheck = Date.now();
       const local = fs.storedBytes();
@@ -525,7 +530,7 @@ export class TenantEngine {
   private async prefetch(budgetMs: number) {
     const fs = this.fs;
     if (!fs?.tiered || !this.tier || fs.openCut) return;
-    if (fs.storedBytes() > this.localMaxBytes / 2) return;
+    if (fs.storedBytesAtMost() > this.localMaxBytes / 2 && fs.storedBytes() > this.localMaxBytes / 2) return;
     const r = await this.tier.fetchAll({ budgetMs, maxBytes: 32 * MB });
     if (r.more) this.scheduleReplication(1000);
   }
@@ -597,6 +602,7 @@ export class TenantEngine {
         databaseBytes: dbSize,
         storedBytes: this.fs!.storedBytes(),
         fs: this.fs!.stats,
+        billedRows: this.host.storage.billing ? { ...this.host.storage.billing } : null,
         fenced: this.fencedReason ?? this.rep?.fenced ?? null,
         replication: this.rep ? this.rep.status() : null,
         journal: this.journal

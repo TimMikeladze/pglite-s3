@@ -177,8 +177,14 @@ Other Workers can skip HTTP and call the Durable Object over RPC: `tenantStub(en
 API; Durable Object SQLite is synchronous too. Files are `fs_node` rows; content is `fs_chunk(fid, idx, ver,
 data)` with 64KB chunks keyed by a stable file id (renames are free; truncation either re-keys or writes
 tombstones so restores can't resurrect data). All-zero chunks are stored empty. Writes go to an LRU cache and
-are flushed in a single transaction after each query (and mid-query past 8MB dirty), which keeps on-disk state
-crash-consistent and preserves Postgres's WAL-before-data ordering.
+are flushed in single transactions, which keeps on-disk state crash-consistent. The sync after each query
+persists the WAL; data pages Postgres writes back wait in the cache (coalescing) until a checkpoint, 8MB of
+dirty data, a metadata operation or a replication cut, which is safe because Postgres writes WAL before the
+pages it covers and redoes them after a crash. A commit therefore costs one SQLite row, the unit Cloudflare
+bills writes in (see [COSTS.md](COSTS.md)). Pages can't tear (a page never spans a chunk and chunks are
+written whole), so full-page images are off. There is no index on `ver` (it would double every write);
+an incremental cut reads the chunks written since the last one, tracked in memory, and only the first
+cut after a restart or restore scans the table.
 
 **Tiering** (`src/tiering/fetcher.ts`, location tables in the filesystem). Packs are written uncompressed
 (the chunks inside are already zstd), so each chunk is a byte range, and every commit uploads a location
@@ -299,6 +305,14 @@ bun test test/fs-model.test.ts test/fs.test.ts test/replication.test.ts   # unit
 bun test test/tiering.test.ts                                              # eviction, faults, lazy restore/fork, detach
 moto_server -p 5055 & bun test test/s3.test.ts                            # S3 path (skips if no emulator)
 bun test test/journal.test.ts                                              # commit journal: crash, fencing, trim, rebuild
+bun test test/deferred-writes.test.ts                                      # crashes while data pages lag the WAL
+bun test test/cut-tracking.test.ts                                         # tracked cuts read exactly what a scan reads
 moto_server -p 5055 & bun test test/aws-local.test.ts                     # router + host processes + S3: kill -9, takeover, idle
 npm run dev & bun test test/e2e-client.test.ts                            # full stack in workerd (skips if not running)
 ```
+
+## Costs
+
+`bun bench/cost-model.ts` estimates the monthly bill on Cloudflare and AWS for a scenario (built-ins or
+your own JSON). `bun bench/billed-rows.ts` measures the SQLite rows Cloudflare bills per operation against
+a running worker. [COSTS.md](COSTS.md) has where the money goes and the redesign that cuts it.

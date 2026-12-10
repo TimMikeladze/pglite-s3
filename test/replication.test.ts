@@ -137,7 +137,8 @@ test("rebase compacts deltas and deletes superseded objects", async () => {
   const h = head(store, "t/rb");
   expect(h.base!.hi).toBeGreaterThan(firstBaseHi);
   for (const k of firstBase) expect(store.objects.has(k)).toBe(false);
-  const referenced = new Set([`t/rb/HEAD`, h.nodes, ...h.base!.packs, ...h.deltas.flatMap((d) => d.packs)]);
+  // Everything HEAD refers to: base and delta packs, and each version's file table.
+  const referenced = new Set([`t/rb/HEAD`, ...Replicator.keysOf(h)]);
   const extra = [...store.objects.keys()].filter((k) => !referenced.has(k));
   expect(extra).toEqual([]);
   const r = await restoreInto(store, "t/rb");
