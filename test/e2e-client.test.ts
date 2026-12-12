@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
-import { pgTable, serial, text, integer, boolean, timestamp, jsonb, bigint } from "drizzle-orm/pg-core";
-import { eq, sql, desc } from "drizzle-orm";
+import { pgTable, serial, text, integer, boolean, timestamp, jsonb, bigint, vector, index } from "drizzle-orm/pg-core";
+import { eq, sql, desc, cosineDistance } from "drizzle-orm";
 import { createClient, PgliteS3Error } from "../src/client/index";
 import { drizzleTenant } from "../src/client/drizzle";
 
@@ -48,6 +48,28 @@ test.skipIf(!up)("drizzle over HTTP, per tenant, with migrations-style batches",
   expect((await t.query<{ c: number }>(`select count(*)::int c from users`)).rows[0].c).toBe(2);
   // SQL errors come back structured
   try { await t.query(`select * from users where`); } catch (e: any) { expect(e.code).toBe("42601"); expect(e.status).toBe(400); }
+}, 120_000);
+
+const docs = pgTable("docs", {
+  id: integer("id").primaryKey(),
+  body: text("body").notNull(),
+  emb: vector("emb", { dimensions: 3 }),
+}, (t) => [index("docs_emb").using("hnsw", t.emb.op("vector_cosine_ops"))]);
+
+test.skipIf(!up)("pgvector through drizzle and raw params", async () => {
+  const t = client.tenant(`vec-${Date.now()}`);
+  await t.exec(`create extension if not exists vector; create table docs(id int primary key, body text not null, emb vector(3)); create index docs_emb on docs using hnsw (emb vector_cosine_ops);`);
+  const db = drizzleTenant(t, { schema: { docs } });
+  await db.insert(docs).values([
+    { id: 1, body: "x axis", emb: [1, 0, 0] },
+    { id: 2, body: "y axis", emb: [0, 1, 0] },
+  ]);
+  // A plain JS array binds to a vector parameter without drizzle too.
+  await t.query(`insert into docs values ($1, $2, $3)`, [3, "mostly x", [0.9, 0.1, 0]]);
+  const q = [1, 0.05, 0];
+  const near = await db.select({ id: docs.id, emb: docs.emb, d: cosineDistance(docs.emb, q) }).from(docs).orderBy(cosineDistance(docs.emb, q)).limit(2);
+  expect(near.map((r) => r.id)).toEqual([1, 3]);
+  expect(near[0].emb).toEqual([1, 0, 0]);
 }, 120_000);
 
 test.skipIf(!up)("tenants are isolated and run concurrently", async () => {

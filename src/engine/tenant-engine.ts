@@ -6,7 +6,7 @@ import { Fetcher } from "../tiering/fetcher";
 import { Journal, type JournalMode } from "../journal/journal";
 import { Replicator, FencedError, ForkError, forkDatabase, livePins, readHistory, type Head } from "../replication/replicator";
 import type { BlobStore } from "../replication/blobstore";
-import { DRIVER_PARSERS } from "../server/parsers";
+import { DRIVER_PARSERS, TOUCHES_EXTENSIONS, hasArrayParam, vectorSerializers, type Serializers } from "../server/parsers";
 import type { QueryResult, RpcResult, Statement, RowMode, TenantStatus } from "../types";
 
 /**
@@ -131,6 +131,8 @@ export class TenantEngine {
   private fs?: DOStorageFS;
   private rep: Replicator | null = null;
   private pg?: PGlite;
+  /** pgvector parameter serializers, read on the first array parameter. null: read again. */
+  private serializers: Serializers | null = null;
   private storageReady?: Promise<void>;
   private pgReady?: Promise<PGlite>;
   private alarmSet = false;
@@ -355,6 +357,7 @@ export class TenantEngine {
           // initdb or crash recovery wrote files: make them durable before serving.
           await this.durable({ force: true });
           if (!this.fs!.getMeta("pg_ready")) this.fs!.putMeta("pg_ready", 1);
+          this.serializers = null;
           this.pg = pg;
           return pg;
         } catch (e: any) {
@@ -560,9 +563,17 @@ export class TenantEngine {
   }
 
   query(tenant: string, sql: string, params: unknown[] = [], opts: { rowMode?: RowMode } = {}) {
-    return this.run(() =>
-      this.withFaults(tenant, async (pg) => toResult(await pg.query(sql, params, { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS }))),
-    );
+    return this.run(async () => {
+      // Read in its own withFaults: a fault there must not replay the statement.
+      if (hasArrayParam(params) && !this.serializers) this.serializers = await this.withFaults(tenant, vectorSerializers);
+      try {
+        return await this.withFaults(tenant, async (pg) =>
+          toResult(await pg.query(sql, params, { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS, serializers: this.serializers ?? undefined })),
+        );
+      } finally {
+        if (TOUCHES_EXTENSIONS.test(sql)) this.serializers = null;
+      }
+    });
   }
 
   exec(tenant: string, sql: string) {
@@ -580,6 +591,8 @@ export class TenantEngine {
             // An error inside an explicit BEGIN leaves the session in an aborted transaction.
             if (hasTxControl) await pg.exec("ROLLBACK").catch(() => {});
             throw e;
+          } finally {
+            if (TOUCHES_EXTENSIONS.test(sql)) this.serializers = null;
           }
         },
         { replay },
@@ -589,15 +602,24 @@ export class TenantEngine {
 
   transaction(tenant: string, statements: Statement[], opts: { rowMode?: RowMode } = {}) {
     return this.run(() =>
-      this.withFaults(tenant, (pg) =>
-        pg.transaction(async (tx) => {
-          const out: QueryResult[] = [];
-          for (const s of statements) {
-            out.push(toResult(await tx.query(s.sql, s.params ?? [], { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS })));
-          }
-          return out;
-        }),
-      ),
+      this.withFaults(tenant, async (pg) => {
+        try {
+          return await pg.transaction(async (tx) => {
+            const out: QueryResult[] = [];
+            for (const s of statements) {
+              const params = s.params ?? [];
+              // Read inside the transaction: an earlier statement in it may have created the types.
+              if (hasArrayParam(params) && !this.serializers) this.serializers = await vectorSerializers(tx);
+              out.push(toResult(await tx.query(s.sql, params, { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS, serializers: this.serializers ?? undefined })));
+              if (TOUCHES_EXTENSIONS.test(s.sql)) this.serializers = null;
+            }
+            return out;
+          });
+        } finally {
+          // A rollback discards types read inside the transaction.
+          if (statements.some((s) => TOUCHES_EXTENSIONS.test(s.sql))) this.serializers = null;
+        }
+      }),
     );
   }
 

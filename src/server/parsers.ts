@@ -14,3 +14,23 @@ const raw = (x: string) => x;
 export const DRIVER_PARSERS: Record<number, (x: string) => any> = Object.fromEntries(
   RAW_OIDS.map((oid) => [oid, raw]),
 );
+
+/**
+ * Query parameters for pgvector columns. PGlite serializes a parameter whose type it doesn't
+ * know with toString(), so [1,2,3] arrives as "1,2,3" and vector_in rejects it. vector and
+ * halfvec get their OIDs at CREATE EXTENSION time, so they're read per database.
+ */
+export type Serializers = Record<number, (x: any) => string>;
+const VECTOR_TYPES_SQL = `select oid::int as oid from pg_type where typname in ('vector', 'halfvec') and typtype = 'b'`;
+const isArrayLike = (v: unknown) => Array.isArray(v) || ArrayBuffer.isView(v);
+const vectorText = (v: any) => (isArrayLike(v) ? `[${Array.from(v as ArrayLike<number>).join(",")}]` : String(v));
+
+export async function vectorSerializers(pg: { query<T>(sql: string): Promise<{ rows: T[] }> }): Promise<Serializers> {
+  const { rows } = await pg.query<{ oid: number }>(VECTOR_TYPES_SQL);
+  return Object.fromEntries(rows.map((r) => [r.oid, vectorText]));
+}
+
+export const hasArrayParam = (params: unknown[]) => params.some(isArrayLike);
+
+/** Statements that can create or drop the vector types. */
+export const TOUCHES_EXTENSIONS = /\bextension\b/i;

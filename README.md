@@ -202,6 +202,77 @@ Next.js on Vercel can import it without `transpilePackages`.
 Values come back the way node-postgres + Drizzle expect: ints/floats/bools/JSON/arrays parsed; timestamps,
 dates, `int8`, `numeric` and `bytea` as Postgres text.
 
+### Vectors (pgvector)
+
+pgvector 0.8.7 is bundled on every host: `vector`, `halfvec`, `sparsevec`, `bit`, HNSW and IVFFlat indexes.
+Indexes are ordinary relation files, so they replicate, restore, fork and tier like the rest of the database.
+
+```ts
+import { pgTable, integer, text, vector, index } from "drizzle-orm/pg-core";
+import { cosineDistance } from "drizzle-orm";
+
+export const docs = pgTable("docs", {
+  id: integer("id").primaryKey(),
+  body: text("body").notNull(),
+  emb: vector("emb", { dimensions: 384 }),
+}, (t) => [index("docs_emb").using("hnsw", t.emb.op("vector_cosine_ops"))]);
+
+// the migration needs `create extension if not exists vector;` before the table
+const near = await db.select({ id: docs.id, d: cosineDistance(docs.emb, q) })
+  .from(docs).orderBy(cosineDistance(docs.emb, q)).limit(10);
+```
+
+Plain SQL takes a JS array (or `Float32Array`) for a `vector` or `halfvec` parameter:
+`t.query("select id from docs order by emb <=> $1 limit 10", [q])`. A `sparsevec` parameter goes as text,
+`'{1:0.5,7:1}/1000'`. Results come back as pgvector text (`"[1,0,0]"`), the same as node-postgres; Drizzle's
+`vector` column turns it into `number[]`.
+
+Size the index against memory. Defaults are tuned for the 128MB Durable Object: `maintenance_work_mem=16MB`,
+`shared_buffers=8MB`, a 16MB chunk cache. Two things happen when a tenant outgrows them:
+
+- **Index builds.** An HNSW graph that doesn't fit `maintenance_work_mem` is built on disk: 20,000 rows
+  took 346s instead of 12s. pgvector logs `hnsw graph no longer fits into maintenance_work_mem after 7980 tuples`
+  for 384-d vectors at 16MB. Raise it for the one statement in a batch; `set local` reverts at commit:
+
+  ```ts
+  await t.transaction([
+    { sql: "set local maintenance_work_mem = '64MB'" },
+    { sql: "create index docs_emb on docs using hnsw (emb vector_cosine_ops)" },
+  ]);
+  ```
+
+  A plain `set` sticks: a tenant is one long-lived session.
+- **Queries and inserts.** Once the index is bigger than `shared_buffers` plus the chunk cache, every
+  search pages it through the cache. On the Bun host raise `PGLITE_CACHE_MB` or
+  `PGLITE_POSTGRESQL_CONF=shared_buffers=64MB` (both are per tenant, so multiply by open tenants).
+
+Measured with random 384-d vectors, cosine HNSW (m=16, ef_construction=64), in-process on an M-series Mac
+(`DOStorageFS` + `bun:sqlite`). Build time:
+
+| Rows | `maintenance_work_mem` | Build |
+|---|---|---|
+| 5,000 | 16MB (default) | 2.2s |
+| 10,000 | 16MB | 23.6s |
+| 20,000 | 16MB | 346s |
+| 20,000 | 64MB | 11–13s |
+| 50,000 | 128MB | 31.4s |
+
+Search and insert at 20,000 rows (39MB index, 32MB table):
+
+| Caches | KNN (k=10) | Insert one row |
+|---|---|---|
+| defaults | 33ms | 47ms |
+| `PGLITE_CACHE_MB=96` | 3.0ms | 7.8ms |
+| `shared_buffers=64MB` | 1.1ms | 4.2ms |
+
+At 5,000 rows with defaults: 1.5ms KNN, 4.8ms insert.
+
+In local workerd over HTTP: 5,000 rows build in 2.8s and search in 7ms; 20,000 rows with `set local
+maintenance_work_mem = '64MB'` build in 14.6s and search in 180ms with default caches. Local workerd doesn't
+enforce the 128MB isolate limit, so I haven't verified how far past ~10k rows × 384-d a deployed Durable
+Object gets before it runs out of memory. `halfvec` stores 2 bytes per dimension instead of 4. Builds are also bounded by the
+5-minute `cpu_ms` limit in `example/wrangler.jsonc`.
+
 ### HTTP API
 
 All routes need `Authorization: Bearer <token>`; tenant ids match `[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}`.
@@ -350,6 +421,8 @@ PGlite's filesystem during startup. `pglite.wasm`'s imported memory minimum is p
 - One writer per tenant (by design: the Durable Object). Many tenants scale out independently.
 - Without a bucket (or with `PGLITE_TIERING=off`), a tenant holds at most 10GB of *compressed* data (the
   Durable Object limit; typical row data compresses ~4×, vectors barely).
+- Vector indexes should fit the tenant's caches. Past that, searches page through them; see
+  [Vectors](#vectors-pgvector) for measured sizes.
 - With tiering, the working set must fit the watermark. A query whose cold data is large pays network
   fetches: a point lookup on cold data adds roughly one or two R2 round trips per faulting page, and a
   cold scan retries a handful of times while readahead widens. Every fetch is an R2 class B operation.
@@ -386,6 +459,7 @@ moto_server -p 5055 & bun test test/s3.test.ts                            # S3 p
 bun test test/journal.test.ts                                              # commit journal: crash, fencing, trim, rebuild
 bun test test/deferred-writes.test.ts                                      # crashes while data pages lag the WAL
 bun test test/cut-tracking.test.ts                                         # tracked cuts read exactly what a scan reads
+bun test test/vector.test.ts                                               # pgvector params, HNSW, replicate + restore
 moto_server -p 5055 & bun test test/aws-local.test.ts                     # router + host processes + S3: kill -9, takeover, idle
 npm run dev & bun test test/e2e-client.test.ts                            # full stack in workerd (skips if not running)
 ```
