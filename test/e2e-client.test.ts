@@ -66,6 +66,8 @@ test.skipIf(!up)("pgvector through drizzle and raw params", async () => {
   ]);
   // A plain JS array binds to a vector parameter without drizzle too.
   await t.query(`insert into docs values ($1, $2, $3)`, [3, "mostly x", [0.9, 0.1, 0]]);
+  // Float32Array goes over JSON as a plain array.
+  await t.query(`insert into docs values ($1, $2, $3)`, [4, "z axis", new Float32Array([0, 0, 1])]);
   const q = [1, 0.05, 0];
   const near = await db.select({ id: docs.id, emb: docs.emb, d: cosineDistance(docs.emb, q) }).from(docs).orderBy(cosineDistance(docs.emb, q)).limit(2);
   expect(near.map((r) => r.id)).toEqual([1, 3]);

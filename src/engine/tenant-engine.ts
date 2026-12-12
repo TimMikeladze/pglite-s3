@@ -133,6 +133,8 @@ export class TenantEngine {
   private pg?: PGlite;
   /** pgvector parameter serializers, read on the first array parameter. null: read again. */
   private serializers: Serializers | null = null;
+  /** Bumped when extensions may have changed: a read that started earlier is not cached. */
+  private serializersGen = 0;
   private storageReady?: Promise<void>;
   private pgReady?: Promise<PGlite>;
   private alarmSet = false;
@@ -357,7 +359,7 @@ export class TenantEngine {
           // initdb or crash recovery wrote files: make them durable before serving.
           await this.durable({ force: true });
           if (!this.fs!.getMeta("pg_ready")) this.fs!.putMeta("pg_ready", 1);
-          this.serializers = null;
+          this.dropSerializers();
           this.pg = pg;
           return pg;
         } catch (e: any) {
@@ -562,16 +564,32 @@ export class TenantEngine {
     }
   }
 
+  private dropSerializers() {
+    this.serializers = null;
+    this.serializersGen++;
+  }
+
+  /** Serializers for a statement's params, or undefined when none is an array. */
+  private async vectorParams(params: unknown[], read: () => Promise<Serializers>): Promise<Serializers | undefined> {
+    if (!hasArrayParam(params)) return undefined;
+    if (this.serializers) return this.serializers;
+    const gen = this.serializersGen;
+    const serializers = await read();
+    // Requests interleave: a CREATE/DROP EXTENSION may have finished while this read waited.
+    if (gen === this.serializersGen) this.serializers = serializers;
+    return serializers;
+  }
+
   query(tenant: string, sql: string, params: unknown[] = [], opts: { rowMode?: RowMode } = {}) {
     return this.run(async () => {
       // Read in its own withFaults: a fault there must not replay the statement.
-      if (hasArrayParam(params) && !this.serializers) this.serializers = await this.withFaults(tenant, vectorSerializers);
+      const serializers = await this.vectorParams(params, () => this.withFaults(tenant, vectorSerializers));
       try {
         return await this.withFaults(tenant, async (pg) =>
-          toResult(await pg.query(sql, params, { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS, serializers: this.serializers ?? undefined })),
+          toResult(await pg.query(sql, params, { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS, serializers })),
         );
       } finally {
-        if (TOUCHES_EXTENSIONS.test(sql)) this.serializers = null;
+        if (TOUCHES_EXTENSIONS.test(sql)) this.dropSerializers();
       }
     });
   }
@@ -592,7 +610,7 @@ export class TenantEngine {
             if (hasTxControl) await pg.exec("ROLLBACK").catch(() => {});
             throw e;
           } finally {
-            if (TOUCHES_EXTENSIONS.test(sql)) this.serializers = null;
+            if (TOUCHES_EXTENSIONS.test(sql)) this.dropSerializers();
           }
         },
         { replay },
@@ -609,15 +627,15 @@ export class TenantEngine {
             for (const s of statements) {
               const params = s.params ?? [];
               // Read inside the transaction: an earlier statement in it may have created the types.
-              if (hasArrayParam(params) && !this.serializers) this.serializers = await vectorSerializers(tx);
-              out.push(toResult(await tx.query(s.sql, params, { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS, serializers: this.serializers ?? undefined })));
-              if (TOUCHES_EXTENSIONS.test(s.sql)) this.serializers = null;
+              const serializers = await this.vectorParams(params, () => vectorSerializers(tx));
+              out.push(toResult(await tx.query(s.sql, params, { rowMode: opts.rowMode ?? "object", parsers: DRIVER_PARSERS, serializers })));
+              if (TOUCHES_EXTENSIONS.test(s.sql)) this.dropSerializers();
             }
             return out;
           });
         } finally {
           // A rollback discards types read inside the transaction.
-          if (statements.some((s) => TOUCHES_EXTENSIONS.test(s.sql))) this.serializers = null;
+          if (statements.some((s) => TOUCHES_EXTENSIONS.test(s.sql))) this.dropSerializers();
         }
       }),
     );

@@ -42,6 +42,9 @@ export class PgliteS3Error extends Error {
   }
 }
 
+// JSON.stringify writes a Float32Array as {"0":…}: send embeddings as plain arrays.
+const floatArrays = (_: string, v: unknown) => (v instanceof Float32Array || v instanceof Float64Array ? Array.from(v) : v);
+
 /** HTTP client for one tenant database. Safe to use from Vercel, Node, Bun, browsers, Workers. */
 export class TenantClient {
   constructor(private o: ClientOptions, readonly tenant: string) {}
@@ -65,7 +68,7 @@ export class TenantClient {
       res = await f(`${this.o.url.replace(/\/+$/, "")}/v1/tenants/${encodeURIComponent(this.tenant)}/${action}`, {
         method,
         headers: { authorization: `Bearer ${this.o.token}`, ...(body ? { "content-type": "application/json" } : {}) },
-        body: body ? JSON.stringify(body) : undefined,
+        body: body ? JSON.stringify(body, floatArrays) : undefined,
         signal: timeout > 0 ? AbortSignal.timeout(timeout) : undefined,
       });
     } catch (e: any) {

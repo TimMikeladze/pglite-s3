@@ -51,13 +51,27 @@ test("pgvector: array params, HNSW search, replicate and restore", async () => {
   await fresh.shutdown();
 }, 300_000);
 
-test("pgvector: a rolled-back CREATE EXTENSION leaves params working after it is created", async () => {
+test("pgvector: serializers follow CREATE/DROP EXTENSION, rollbacks and Float32Array", async () => {
   const h = host(new MemoryStore());
   const api = h.api("r");
-  const r = await api.transaction("r", [{ sql: `create extension vector` }, { sql: `select 1/0` }]);
+  // Reads the vector OIDs inside a transaction that then rolls back.
+  const r = await api.transaction("r", [
+    { sql: `create extension vector` },
+    { sql: `create table t(v vector(3))` },
+    { sql: `insert into t values ($1)`, params: [[1, 2, 3]] },
+    { sql: `select 1/0` },
+  ]);
   expect(r.ok).toBe(false);
+  // Cached before the extension exists: an array param to an int[] column.
+  await ok(api.exec("r", `create table a(x int[])`));
+  await ok(api.query("r", `insert into a values ($1)`, [[1, 2]]));
   await ok(api.exec("r", `create extension vector; create table t(v vector(3))`));
   await ok(api.query("r", `insert into t values ($1)`, [[1, 2, 3]]));
-  expect((await ok(api.query("r", `select v from t`))).rows).toEqual([{ v: "[1,2,3]" }]);
+  await ok(api.query("r", `insert into t values ($1)`, [new Float32Array([0.5, 0, 1])]));
+  expect((await ok(api.query("r", `select v from t`))).rows).toEqual([{ v: "[1,2,3]" }, { v: "[0.5,0,1]" }]);
+  // New OIDs after a drop and re-create.
+  await ok(api.exec("r", `drop extension vector cascade; create extension vector; create table u(v halfvec(2))`));
+  await ok(api.query("r", `insert into u values ($1)`, [[1, 2]]));
+  expect((await ok(api.query("r", `select v from u`))).rows).toEqual([{ v: "[1,2]" }]);
   await h.shutdown();
 }, 120_000);
